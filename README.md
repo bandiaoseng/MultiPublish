@@ -1,19 +1,21 @@
-# MultiPublish 多平台视频发布
+# MultiPublish 多平台发布助手
 
-基于 [whut09/MultiPublish](https://github.com/whut09/MultiPublish) 的开发版本，保留原作者 MIT 许可。
+Windows 10/11 64 位桌面应用。支持管理平台账号、发布图文和视频、收取消息、登记制作记录和查看团队近五天作品数据。项目基于 MultiPublish，保留原作者的 MIT 许可。[上游仓库](https://github.com/whut09/MultiPublish)
 
-## 安装和首次使用
+## 安装与升级
 
-打开 [Windows 安装包下载页](https://github.com/bandiaoseng/MultiPublish/releases/tag/v0.1.58)，下载 MultiPublish-Setup-0.1.58.exe，双击选择安装位置，从桌面快捷方式启动。支持 Windows 10/11 64 位，无需另装 Node.js。
+首次安装或正在使用 0.1.58 及更早版本时，从正式版页面下载 MultiPublish-Setup 开头的 exe，退出原助手并安装到原位置。[下载最新正式版](https://github.com/bandiaoseng/MultiPublish/releases/latest)
 
-在“账号管理”中添加平台并登录自己的账号，再选择视频或图文。安装包不包含账号、Cookie、视频素材或发布记录。
+从 0.1.59 起，助手启动后和持续运行时每四小时检查一次新版。出现提醒后可以继续使用当前版本，也可以在「软件更新」查看说明，点击「下载新版」，并在方便时选择「安装并重启」。无法连接 GitHub 时可以稍后在同一页面重试。
 
-通用安装版数据默认位于 %APPDATA%/MultiPublish。可通过 MULTIPUBLISH_USER_DATA_DIR 指定其他绝对路径。旧个人 F 盘版的数据不会自动导入：如果这台电脑已在使用旧版，请先备份并明确原数据目录，再升级。不要同时让两个版本写入相同目录。
+每台电脑的账号、浏览器会话、发布任务和制作记录保存在本机。通用版默认使用当前 Windows 用户的应用数据目录下的 MultiPublish。原个人版就地升级时会识别原安装目录旁带存储标记的 data 目录。已有自定义配置优先使用 MULTIPUBLISH_USER_DATA_DIR 指定的绝对路径。
 
-本次 0.1.58 是基于 GitHub 已审核的 0.1.57-fdrive.5 源码快照制作的通用安装试用版；不包含原开发目录此后尚未审核同步的改动。已通过类型检查、32 项离线测试及打包程序空白账号启动检查，未逐平台进行真实发布验收。消息中心仍需继续业务验收。
+## 给同事发布新版
 
-## 开发
+1. 在此仓库完成开发，更新 package.json 和 package-lock.json 的版本号，在 docs/releases 下添加同版本号的 Markdown 更新说明。
+2. 在 GitHub 的 Actions 中选择「准备 Windows 正式版」，点击 Run workflow。构建流程执行类型检查和测试，准备包含安装包、latest.yml 和 SHA256SUMS.txt 的 Release 草稿。
+3. 安装体验后将草稿发布为最新正式版。已安装 0.1.59 或更新版本的同事，下次检查时会收到提醒。
 
-使用 Node.js 22.18 或更新的受支持版本，运行 npm ci、npm run typecheck、npm test、node --experimental-strip-types --test src/main/inbox-core.test.ts。npm run dist -- --publish never 构建 NSIS 安装包。
+也可以在 Windows 使用 Node.js 24 本地构建。运行 npm ci、npm run typecheck、npm test 和 npm run dist -- --publish never，随后运行 node scripts/prepare-release.mjs release，把上述三个文件上传到对应版本标签的 Release。
 
-本机首次打包复用了已有依赖和同版本 Electron 运行时；依赖和临时目录均在 F 盘。个人资料排除规则见 UPLOAD_POLICY.md，第三方来源见 docs/THIRD_PARTY.md。
+源码和发布数据的处理约定见 [上传规则](UPLOAD_POLICY.md)。引用的开源项目见 [第三方说明](docs/THIRD_PARTY.md)。

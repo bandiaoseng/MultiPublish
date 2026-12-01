@@ -11,3 +11,24 @@
 .failure-message{display:block;white-space:normal;word-break:break-word;line-height:1.6}.ant-modal .ant-table-cell{vertical-align:top}
 
 .app-version{margin-left:6px;padding:1px 7px;border-radius:10px;background:#eef2fb;color:#5a6a86;font-size:12px;font-style:normal;font-weight:600;letter-spacing:.3px;line-height:18px}
+.platform-settings-list{display:flex;flex-direction:column;gap:12px;margin-top:12px}.platform-setting-card{border:1px solid #e2e8f0;border-radius:10px;background:#fff;overflow:hidden}.platform-setting-card.selected{border-color:#91caff}.platform-setting-heading{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:13px 15px;background:#fafcff}.platform-setting-heading>i{display:grid;place-items:center;width:28px;height:28px;border-radius:50%;color:#fff;font-style:normal;flex:none}.platform-setting-heading>.ant-tag{margin-left:auto;margin-right:0}.platform-setting-body{padding:12px 16px 6px;border-top:1px solid #edf2f7}.platform-setting-note{font-size:12px;margin:8px 0!important}.platform-option-field{display:flex;flex-direction:column;gap:8px;margin-bottom:14px}.platform-inherit{font-size:12px;padding-left:24px}.platform-setting-body .ant-collapse-header{padding-left:0!important}.platform-setting-body .ant-collapse-content-box{padding:4px 0 12px!important}
+.platform-advanced-options { margin-bottom: 14px; padding-bottom: 14px; border-bottom: 1px solid #edf0f5; }
+.platform-feature-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px 20px; margin: 12px 0; }
+.platform-feature { display: flex; flex-direction: column; gap: 4px; }
+.platform-feature > .ant-typography { font-size:12px; padding-left:24px; }
+.platform-review-task { margin-top:12px; padding:12px; background:#f0f7ff; border-radius:8px; }
+.platform-review-task .ant-typography { margin:8px 0; }
+@media(max-width:1000px){.platform-feature-grid {grid-template-columns:1fr;}}
+
+/* Per-account publication readiness and persistent progress. */
+.platform-flow-state {padding:14px 16px;margin-bottom:18px;border:1px solid #d6e4ff;border-radius:8px;background:#f5f9ff;overflow-wrap:anywhere}
+.platform-flow-state ul {margin:10px 0;padding-left:20px;color:#5b6473}
+.platform-flow-state li {margin:5px 0;line-height:1.65}
+.platform-flow-state .ant-btn {margin-top:8px}
+.platform-flow-state.flow-submitted {border-color:#b7eb8f;background:#f6ffed}
+.platform-flow-state.flow-needs_input,.platform-flow-state.flow-uncertain {border-color:#ffe58f;background:#fffbe6}
+.publish-resume-banner {display:flex;align-items:center;justify-content:space-between;gap:16px;padding:12px 16px;background:#f5f9ff;border-radius:8px;margin-bottom:22px;flex-wrap:wrap}
+.publish-flow-summary {border-top:1px solid #e9edf4;padding-top:20px;margin-top:12px}
+
+.publish-flow-overview {margin-bottom:18px}
+.publish-flow-overview .ant-table-cell {overflow-wrap:anywhere}

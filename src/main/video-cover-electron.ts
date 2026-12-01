@@ -1,16 +1,19 @@
-import { nativeImage } from 'electron';
+import path from 'node:path';
+import { app, nativeImage } from 'electron';
 import type { WebContents, WebFrameMain } from 'electron';
 import { promises as fs } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { coverPageAction, setCustomVideoCover } from './video-cover';
 import type { CoverIO, CoverPlatform, CoverSnapshot, CoverVariant } from './video-cover';
 import { preparePlatformCover } from './cover-aspect';
+import { savedCoverMatches } from './cover-image-match';
 
 export function createElectronCoverIO(wc: WebContents, platform: CoverPlatform) {
   const tracePath=process.env.MULTIPUBLISH_COVER_TRACE;
   let lastState='';
-  const trace=async (value:unknown)=>{if(tracePath?.startsWith('F:\\Codex\\MultiPublish\\outputs\\cover-publish-fix\\'))await fs.appendFile(tracePath,JSON.stringify({at:new Date().toISOString(),platform,...value as object})+'\n').catch(()=>undefined);};
+  const trace=async (value:unknown)=>{if(tracePath && path.resolve(tracePath)===path.join(app.getPath('logs'),'cover-trace.jsonl'))await fs.appendFile(tracePath,JSON.stringify({at:new Date().toISOString(),platform,...value as object})+'\n').catch(()=>undefined);};
   let coverKeyConfirmed = false;
+  let coverKey = '';
   const pending = new Set<string>();
   const listener = async (_event: unknown, method: string, params: any) => {
     if (method === 'Network.responseReceived' && /cover\/upload/.test(String(params.response?.url)) && params.response?.status >= 200 && params.response?.status < 300) pending.add(params.requestId);
@@ -18,7 +21,7 @@ export function createElectronCoverIO(wc: WebContents, platform: CoverPlatform) 
       try {
         const body = await wc.debugger.sendCommand('Network.getResponseBody', { requestId: params.requestId });
         const payload = JSON.parse(body.base64Encoded ? Buffer.from(body.body, 'base64').toString() : body.body);
-        if (typeof payload?.data?.coverKey === 'string' && payload.data.coverKey.length > 0) coverKeyConfirmed = true;
+        if (payload?.result === 1 && typeof payload?.data?.coverKey === 'string' && payload.data.coverKey.length > 0) { coverKeyConfirmed = true; coverKey = payload.data.coverKey; }
       } catch { /* Remain unconfirmed; the caller must stop rather than publish a default cover. */ }
     }
   };
@@ -67,6 +70,9 @@ export function createElectronCoverIO(wc: WebContents, platform: CoverPlatform) 
       // The publisher is deliberately off-screen. Dispatch on the measured,
       // scoped DOM control so Windows occlusion cannot swallow dialog actions.
       if (kind !== 'open') {
+        if (platform === 'kuaishou' && kind === 'confirm') {
+          return found.frame.executeJavaScript(`(()=>{const state=(${coverPageAction.toString()})('kuaishou','default','read','').state;if(!state.uploaded||state.busy)return false;const el=document.querySelector('[data-multipublish-cover-control="${found.token}"]');if(!el||!el.getClientRects().length||el.closest('button:disabled,[aria-disabled="true"]'))return false;el.click();return true;})()`) as Promise<boolean>;
+        }
         return await found.frame.executeJavaScript(`(()=>{
           const el=document.querySelector('[data-multipublish-cover-control="${found.token}"]');
           if(!el||!el.getClientRects().length||el.closest('button:disabled,[aria-disabled="true"]'))return false;
@@ -124,6 +130,11 @@ export function createElectronCoverIO(wc: WebContents, platform: CoverPlatform) 
       return true;
     },
     async upload(file, variant) {
+      if(platform==='kuaishou'){
+        const size=nativeImage.createFromPath(file).getSize(),ratio=size.width/size.height;
+        const label=([[9/16,'9:16'],[16/9,'16:9'],[1,'1:1'],[3/4,'3:4'],[4/3,'4:3']] as const).find(([r])=>Math.abs(ratio-r)<0.01)?.[1];
+        if(label)for(const frame of frames())await frame.executeJavaScript(`(()=>{const visible=e=>e.getClientRects().length&&getComputedStyle(e).visibility!=='hidden';const dialog=[...document.querySelectorAll('[role="dialog"],.ant-modal')].filter(visible).find(e=>e.innerText.includes('上传封面'));if(!dialog)return;const target=[...dialog.querySelectorAll('button,label,span,div')].filter(visible).filter(e=>e.textContent.trim()===${JSON.stringify(label)}).sort((a,b)=>a.querySelectorAll('*').length-b.querySelectorAll('*').length)[0];target?.click()})()`).catch(()=>undefined);
+      }
       const deadline = Date.now() + 15000;
       let found;
       while (Date.now() < deadline && !found) { found = await find('input', variant); if (!found) await io.sleep(300); }
@@ -135,6 +146,7 @@ export function createElectronCoverIO(wc: WebContents, platform: CoverPlatform) 
       const input = nodes.find((node: any) => node.nodeName === 'INPUT' && node.attributes?.some((value: string, i: number) => value === 'data-multipublish-cover-control' && node.attributes[i+1] === found.token));
       if (!input?.backendNodeId) throw new Error('封面上传控件已刷新，请重试');
       coverKeyConfirmed = false;
+      coverKey = '';
       pending.clear();
       await wc.debugger.sendCommand('DOM.setFileInputFiles', { backendNodeId: input.backendNodeId, files: [file] });
       await trace({action:'upload',variant,control:await found.frame.executeJavaScript(`(()=>{const e=document.querySelector('[data-multipublish-cover-control="${found.token}"]');return {cls:e?.className,count:e?.files?.length,area:e?.closest('.semi-upload,.upload-wrapper,.single-cover-uploader-wrap')?.innerText.slice(0,200)}})()`)});
@@ -143,7 +155,7 @@ export function createElectronCoverIO(wc: WebContents, platform: CoverPlatform) 
     sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
     now: () => Date.now(),
   };
-  return { io, dispose: () => wc.debugger.removeListener('message', listener) };
+  return { io, coverKey: () => coverKey, dispose: () => wc.debugger.removeListener('message', listener) };
 }
 
 export async function applyVideoCover(wc: WebContents, platform: CoverPlatform, file: string) {
@@ -159,19 +171,19 @@ export async function applyVideoCover(wc: WebContents, platform: CoverPlatform, 
   };
   try {
     const result=await setCustomVideoCover(adapter.io, platform, file);
-    if(platform==='xiaohongshu'||platform==='weixin'||platform==='baijiahao')for(const variant of result.variants){
+    if(platform==='xiaohongshu'||platform==='weixin'||platform==='baijiahao'||platform==='kuaishou')for(const variant of result.variants){
       if(!await verifySavedCoverImage(wc,platform,variant,prepared.get(variant)||file))throw new Error('保存后的封面图片与自选图片不符，已停止提交视频');
     }
-    return result;
+    return {...result, coverKey:adapter.coverKey()};
   }
   finally { adapter.dispose(); }
 }
 
 // The XHS canvas can save a newly generated video frame after accepting a file.
 // Compare the actual saved cover pixels, rather than treating a new URL as proof.
-async function verifySavedCoverImage(wc:WebContents,platform:CoverPlatform,variant:CoverVariant,expectedFile:string){
-  const expected=nativeImage.createFromPath(expectedFile).resize({width:32,height:32,quality:'best'}).toBitmap();
-  if(expected.length!==4096)return false;
+export async function verifySavedCoverImage(wc:WebContents,platform:CoverPlatform,variant:CoverVariant,expectedFile:string){
+  const expected=nativeImage.createFromPath(expectedFile);
+  if(expected.isEmpty())return false;
   for(let attempt=0;attempt<4;attempt++){
     for(const frame of [...new Set([wc.mainFrame,...wc.mainFrame.framesInSubtree])]){
       const data=await frame.executeJavaScript(`(${coverPageAction.toString()})(${JSON.stringify(platform)},${JSON.stringify(variant)},'images','')`).catch(()=>undefined) as {images?:string[]}|undefined;
@@ -187,10 +199,7 @@ async function verifySavedCoverImage(wc:WebContents,platform:CoverPlatform,varia
             if(!response.ok||!response.headers.get('content-type')?.startsWith('image/')||Number(response.headers.get('content-length'))>10000000)continue;
             bytes=Buffer.from(await response.arrayBuffer());
           }else continue;
-          const decoded=nativeImage.createFromBuffer(bytes);if(decoded.isEmpty())continue;
-          const actual=decoded.resize({width:32,height:32,quality:'best'}).toBitmap();
-          let difference=0;for(let i=0;i<4096;i++){if(i%4!==3)difference+=Math.abs(actual[i]-expected[i]);}
-          if(difference/(32*32*3*255)<0.1)return true;
+          if(savedCoverMatches(expected,nativeImage.createFromBuffer(bytes),platform))return true;
         }catch{/* A preview that cannot be checked must not allow publication. */}
       }
     }

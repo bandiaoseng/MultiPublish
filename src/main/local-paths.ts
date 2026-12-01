@@ -1,9 +1,10 @@
 import { app } from 'electron';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import {dataLocation} from './data-location';
 
 // Per-user storage is independent of the install directory and survives upgrades.
-const root = process.env.MULTIPUBLISH_USER_DATA_DIR || path.join(app.getPath('appData'), 'MultiPublish');
+const root=dataLocation(process.env.MULTIPUBLISH_USER_DATA_DIR,process.execPath,app.getPath('appData'));
 if (!path.isAbsolute(root)) throw new Error('MultiPublish 数据目录必须是绝对路径');
 const locations = {
   userData: root,

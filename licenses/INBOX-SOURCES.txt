@@ -1,0 +1,47 @@
+MultiPublish 消息中心开源来源与修改说明
+版本：0.1.57-fdrive.9，2026-11-14
+
+原项目：MultiPublish (MIT)
+https://github.com/whut09/MultiPublish
+
+已阅读评估并参考的项目（没有安装或运行这些项目的 CLI/服务）：
+
+1. Social Harvest — Apache-2.0
+https://github.com/yangmaoxin/social-harvest
+参考 adapters/douyin/shared.js、adapters/kuaishou/shared.js、
+adapters/weixin-channels/shared.js 的官方页面读取方式、请求字段与分页逻辑。
+适配到 src/main/inbox-collect.ts、inbox-page.ts、inbox-adapters.ts。
+修改：使用 MultiPublish 原有 Electron 账号分区；增加有限时长读取、长 ID 保真、
+账号隔离、首次导入静默、严格错误状态；不导出 cookies，不使用第三方云服务。
+本次补充：按用户要求仅保留个人私信和视频评论，排除群聊与群消息提醒，
+启动时迁移旧群聊记录。参考单聊范围规则；使用平台明确会话类型，
+没有采用按昵称或正文中的“群”字推测群聊的规则。
+快手恢复适配：核对官网实际评论请求参数，保留接口错误码，失败时不推进成功时间，
+遇到 119110 逐步延长重试间隔并保存重试时间，成功后恢复原检查频率。
+GitHub 未检索到 119110 的可靠含义或现成专项修复，未将其认定为账号封禁或退出登录。
+
+2. OpenCLI — Apache-2.0，Copyright 2025 jackwener
+https://github.com/jackwener/OpenCLI
+参考 clis/xiaohongshu/notifications.js、comment-helpers.js、comment.js 的
+通知数据结构和原评论定位思路。重写为应用内独立适配，无需浏览器扩展或 CLI。
+
+3. xiaohongshu-mcp — Apache-2.0，Copyright 2025 xpzouying
+https://github.com/xpzouying/xiaohongshu-mcp
+参考 xiaohongshu/notification.go、notification_reply.go 对通知 ID 与回复
+目标核验的处理；在 Electron 页面中重新实现，未引入 Go 服务。
+
+以上三项的完整原许可证随本目录保留。检索时的仓库树未发现单独 NOTICE 文件。
+以上项目不是完整的五平台统一收件箱；本次复用适配思路和接口结构，新建消息存储、
+同步调度、界面、回复确认与托盘功能。未引入这些项目的可选数据库、云存储依赖。
+
+发现但未采用：
+https://github.com/NoMooncake/comment-aggregator — 以截图与表格辅助回复，不能直接满足自动收件。
+https://github.com/chitang818/wemedia-baby — 互动收件能力在检索时尚属规划。
+https://github.com/Wanghaibo10/CreatorHub — 未查到明确许可证，未复制或运行其代码。
+
+检索使用通用关键词：GitHub 多平台评论/私信管理、social media inbox、
+Douyin/Kuaishou/Channels/Xiaohongshu comments messages replies、百家号评论私信。
+
+2026-11-20 更新，0.1.57-fdrive.16
+重新核对 Social Harvest adapters/douyin/creator-comments.js（提交 2ad700fb9d5f16352f351b8f91a2d202eaa65e94）的新旧评论接口、comment_info_list/comments 字段以及回复分页方式。保留 Apache-2.0 许可证。
+本地重写适配：空结果/错误时回退、记住可用读取方式、逐作品错误隔离、读取预算后轮换作品、补回评论一次性未读提醒，以及部分读取不再标记完整成功。不引入其 CLI 或依赖，不自动发送回复。

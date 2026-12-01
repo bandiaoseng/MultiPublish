@@ -13,7 +13,7 @@ export function validInboxUrl(platform: Platform, raw: string) {
 }
 export interface InboxResponse { path: string; data: any; query?: Record<string, string>; at: number }
 export function matchesInboxReply(path: string, method: string, postData: string, text: string, targetIds: string[]) {
-  if (method !== 'POST' || !/comment|\/im\/|private.msg/i.test(path) || !/send|publish|reply|add|\/post(?:\/|$)/i.test(path) || /\/(get|list|read|query|search|log|report)[_\/-]/i.test(path)) return false;
+  if (method !== 'POST' || !/comment|\/im\/|private.msg/i.test(path) || !/send|publish|reply|add|create|\/post(?:\/|$)/i.test(path) || /\/(get|list|read|query|search|log|report)[_\/-]/i.test(path)) return false;
   let data: any; try { data=JSON.parse(postData); } catch { data=Object.fromEntries(new URLSearchParams(postData)); }
   const values: string[]=[];
   const visit=(v:any,depth=0)=>{if(depth>8)return;if(v&&typeof v==='object')for(const child of Object.values(v))visit(child,depth+1);else if(v!==null&&v!==undefined){values.push(String(v));if(typeof v==='string'&&v.startsWith('{'))try{visit(JSON.parse(v),depth+1)}catch{}}};
@@ -22,9 +22,10 @@ export function matchesInboxReply(path: string, method: string, postData: string
 }
 /** Capture only known read responses. Authentication headers and cookies are never persisted. */
 export function isInboxReadResponse(path: string) {
-  return /\/comment\/(list|commentList|home|message)(?:\/|$)|\/comment\/read\/.*\/list\/|\/you\/mentions$|\/im\/web\/(v3\/chats|chats\/group|chat\/get_unread)$|\/fetch_sessions_client$|\/private-msg\/(get-history-msg|get-new-msg|get-session-info)$/.test(path);
+  return /\/comment\/(list|commentList|home|message)(?:\/|$)|\/comment\/read\/.*\/list\/|\/you\/mentions$|\/im\/web\/(v3\/chats|chat\/get_unread)$|\/fetch_sessions_client$|\/private-msg\/(get-history-msg|get-new-msg|get-session-info)$/.test(path);
 }
 const str = (value: any) => value === null || value === undefined ? '' : String(value);
+const groupId = (value: unknown) => value !== undefined && value !== null && String(value) !== '' && String(value) !== '0';
 const ms = (value: any) => { const n = Number(value); return n > 0 && Number.isFinite(n) ? (n < 1e11 ? n * 1000 : n) : undefined; };
 function content(value: any) { if (value && typeof value === 'object') return str(value.text || value.content || value.desc); try { const parsed = JSON.parse(value); return str(parsed.text || parsed.content || parsed.desc || value); } catch { return str(value); } }
 
@@ -42,28 +43,30 @@ export function inboxFromResponses(platform: Platform, kind: InboxKind, records:
           context: str(post.content || row.title), postId: str(post.id), sourceUrl: source, timestamp: ms(row.time), direction: 'incoming' });
       }
     }
-    if (platform === 'xiaohongshu' && kind === 'private' && /\/im\/web\/(v3\/chats|chats\/group)$/.test(path) && data?.success === true && Array.isArray(data.data?.chats)) {
+    if (platform === 'xiaohongshu' && kind === 'private' && /\/im\/web\/v3\/chats$/.test(path) && data?.success === true && Array.isArray(data.data?.chats)) {
       recognized = true;
       for (const row of data.data.chats) {
-        const group = !!row.group_id, id = str(row.chat_user_id || row.group_id), info = row.info || {};
-        add({ remoteId: (group ? 'group:' : 'user:') + id, threadId: id, authorId: id, author: str(info.nickname || info.user_name || info.group_name || '小红书用户'),
-          text: str(row.last_msg_content || '[非文字消息]'), context: group ? '群聊' : '私信', timestamp: ms(row.last_msg_time), sourceUrl: source,
+        if (groupId(row.group_id) || row.is_group === true || row.isGroupChat === true) continue;
+        const id = str(row.chat_user_id), info = row.info || {}; if (!id) continue;
+        add({ remoteId: 'user:' + id, threadId: id, authorId: id, author: str(info.nickname || info.user_name || '小红书用户'),
+          text: str(row.last_msg_content || '[非文字消息]'), context: '私信', conversationType: 'direct', timestamp: ms(row.last_msg_time), sourceUrl: source,
           sourceUnread: typeof row.unread_count === 'number' ? row.unread_count > 0 : undefined, direction: 'unknown' });
       }
     }
     if (platform === 'baijiahao' && kind === 'private' && path.endsWith('/fetch_sessions_client') && data?.error_code === 0 && Array.isArray(data.sessions)) {
       recognized = true;
       for (const row of data.sessions) {
+        if (groupId(row.contacter_group_id)) continue;
         const id = str(row.contacter_uk || row.contacter_baidu_uk);
         add({ remoteId: id, threadId: id, authorId: id, author: str(row.contacter_nick_name || '百家号用户'), text: content(row.last_content) || str(row.desc) || '[非文字消息]',
-          context: row.contacter_group_id ? '群聊' : '私信', sourceUrl: source, timestamp: ms(row.last_time), sourceUnread: Number(row.unread_num) > 0, direction: 'unknown' });
+          context: '私信', conversationType: 'direct', sourceUrl: source, timestamp: ms(row.last_time), sourceUnread: Number(row.unread_num) > 0, direction: 'unknown' });
       }
     }
-    if (platform === 'douyin' && kind === 'comment' && /\/comment\/.*list/.test(path) && data?.status_code === 0 && Array.isArray(data.comments)) {
+    if (platform === 'douyin' && kind === 'comment' && /\/comment\/.*list/.test(path) && data?.status_code === 0 && (Array.isArray(data.comment_info_list) || Array.isArray(data.comments) || data.comments === null && data.total === 0 && !data.has_more)) {
       recognized = true;
-      for (const c of data.comments) { const postId = str(c.aweme_id || query?.aweme_id);
-        add({ remoteId: str(c.cid), threadId: str(c.reply_id && c.reply_id !== '0' ? c.reply_id : c.cid), authorId: str(c.user?.uid), author: str(c.user?.nickname || '抖音用户'),
-          text: str(c.text || '[图片或表情评论]'), context: '视频评论', postId, sourceUrl: source + '?aweme_id=' + encodeURIComponent(postId), timestamp: ms(c.create_time), direction: 'incoming' });
+      for (const c of data.comment_info_list || data.comments || []) { const postId = str(c.aweme_id || query?.aweme_id || query?.item_id),user=c.user||c.user_info||{},cid=str(c.cid||c.comment_id||c.id);
+        add({ remoteId: cid, threadId: str(query?.comment_id || (c.reply_id && c.reply_id !== '0' ? c.reply_id : cid)), authorId: str(user.uid||user.user_id), author: str(user.nickname||user.screen_name||user.name||'抖音用户'),
+          text: str(c.text || c.comment_text || c.content || '[图片或表情评论]'), context: '视频评论', postId, sourceUrl: source + (query?.item_id?'?item_id='+encodeURIComponent(query.item_id)+'&':'?')+'aweme_id=' + encodeURIComponent(postId), timestamp: ms(c.create_time), direction: c.is_author===true||c.is_author===1?'outgoing':'incoming' });
       }
     }
     if (platform === 'kuaishou' && kind === 'comment' && path.endsWith('/comment/commentList') && data?.result === 1 && Array.isArray(data.data?.list)) {

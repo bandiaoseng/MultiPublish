@@ -83,6 +83,13 @@ export class PersistentJsonStore<T> {
     return structuredClone(this.data);
   }
 
+  /** Replace the recovery copy after an explicit data removal, serialized with ordinary saves. */
+  async checkpointBackup() {
+    const operation = this.updateQueue.then(() => fs.copyFile(this.file, this.backupFile));
+    this.updateQueue = operation.catch(() => undefined);
+    await operation;
+  }
+
   async update(fn: (data: T) => void) {
     let snapshot: T | undefined;
     const operation = this.updateQueue.then(async () => {
@@ -91,8 +98,8 @@ export class PersistentJsonStore<T> {
       fn(next);
       this.options.parse(next);
       if (JSON.stringify(next) !== before) {
+        await this.save(next);
         this.data = next;
-        await this.save();
       }
       snapshot = this.get();
     });
@@ -109,9 +116,9 @@ export class PersistentJsonStore<T> {
     });
   }
 
-  private async save() {
+  private async save(data: T = this.data) {
     await fs.mkdir(this.options.directory, {recursive: true});
-    const content = JSON.stringify(this.data, null, 2);
+    const content = JSON.stringify(data, null, 2);
     const handle = await fs.open(this.temporaryFile, 'w');
     try {
       await handle.writeFile(content, 'utf8');
@@ -122,7 +129,6 @@ export class PersistentJsonStore<T> {
     if (await exists(this.file)) {
       await fs.copyFile(this.file, this.backupFile);
     }
-    await fs.rm(this.file, {force: true});
     await fs.rename(this.temporaryFile, this.file);
   }
 }

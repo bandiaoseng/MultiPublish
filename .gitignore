@@ -16,6 +16,13 @@
 !/tsconfig.json
 !/LICENSE
 !/docs/THIRD_PARTY.md
+!/docs/releases/*.md
+!/.github/workflows/windows-release.yml
+!/scripts/prepare-release.mjs
+!/services/team-stats/*.mjs
+!/services/team-stats/README.md
+!/licenses/*-LICENSE.txt
+!/licenses/INBOX-SOURCES.txt
 !/docs/third-party/*-LICENSE.txt
 # Always exclude personal data and credentials.
 

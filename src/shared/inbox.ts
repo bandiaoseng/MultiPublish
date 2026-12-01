@@ -1,7 +1,11 @@
 import type { Platform } from './types';
 
 export type InboxKind = 'comment' | 'private';
-export type InboxConnection = 'waiting' | 'syncing' | 'ready' | 'login_required' | 'unavailable' | 'error';
+export type InboxConnection = 'waiting' | 'syncing' | 'ready' | 'partial' | 'login_required' | 'unavailable' | 'error';
+export interface InboxCollectionState {
+  nextWorkId?: string;
+  modes?: Record<string, 'select' | 'legacy'>;
+}
 export interface InboxEntry {
   id: string;
   accountId: string;
@@ -24,11 +28,13 @@ export interface InboxEntry {
   replyStatus: 'none' | 'sending' | 'sent' | 'uncertain';
   replies: Array<{ text: string; at: number; status: 'sent' | 'uncertain' }>;
   replyDraft?: string;
+  replyDetail?: string;
   sourceUnread?: boolean;
   direction?: 'incoming' | 'outgoing' | 'unknown';
+  conversationType?: 'direct' | 'group';
 }
 export type InboxCandidate = Pick<InboxEntry, 'remoteId' | 'threadId' | 'authorId' | 'author' | 'text' | 'context' | 'sourceUrl'> &
-  Partial<Pick<InboxEntry, 'postId' | 'timestamp' | 'timeLabel' | 'sourceUnread' | 'direction'>>;
+  Partial<Pick<InboxEntry, 'postId' | 'timestamp' | 'timeLabel' | 'sourceUnread' | 'direction' | 'conversationType'>>;
 export interface InboxChannel {
   accountId: string;
   kind: InboxKind;
@@ -37,6 +43,9 @@ export interface InboxChannel {
   lastAttempt?: number;
   lastSuccess?: number;
   initialized?: boolean;
+  retryAt?: number;
+  failureCount?: number;
+  collectionState?: InboxCollectionState;
 }
 export interface InboxData {
   schema: 1;

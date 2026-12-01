@@ -1,5 +1,7 @@
 import { app } from "electron";
 import { PersistentJsonStore } from "./persistent-store";
+import { parsePlatformOptions } from '../shared/platform-options';
+import { parsePublishAt } from '../shared/publish-schedule';
 import type {
   Account,
   AccountSelections,
@@ -29,11 +31,17 @@ const platforms = new Set([
 const statuses = new Set(["checking", "logged_in", "logged_out"]);
 const taskStatuses = new Set([
   "pending",
+  "awaiting_review",
+  "review_ready",
+  "review_expired",
   "opening",
   "uploading",
   "publishing",
   "manual_required",
   "success",
+  "scheduled",
+  "schedule_unconfirmed",
+  "submission_unconfirmed",
   "failed",
 ]);
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -107,6 +115,8 @@ function parseAppData(value: unknown): AppData {
         draft.topics === undefined ? [] : stringArray(draft.topics, "话题标签"),
       mediaPaths,
       accountIds,
+      platformOptions: parsePlatformOptions(draft.platformOptions),
+      publishAt: parsePublishAt(draft.publishAt),
       declareOriginal: draft.declareOriginal === true || undefined,
       baijiahaoAiGenerated: draft.baijiahaoAiGenerated === true || undefined,
       baijiahaoCoverPath: isString(draft.baijiahaoCoverPath) ? draft.baijiahaoCoverPath : undefined,

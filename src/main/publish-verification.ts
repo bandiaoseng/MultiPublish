@@ -1,3 +1,7 @@
+export function publicationTitle(platform:string,draft:{title:string;description:string}) {
+  return platform==='kuaishou' ? draft.description.trim() || draft.title.trim() : draft.title;
+}
+
 export function publishUploadTimeout(platform: string) {
   // 小红书 2026-11-05 用户批次实证：9MB 视频上传+转码耗时超过 3 分钟窗口，
   // 发布按钮在转码完成前持续禁用（页面已显示"重新上传"即文件已就位），
@@ -8,7 +12,7 @@ export function publishUploadTimeout(platform: string) {
 }
 
 export function backendTitleCandidates(platform: string, title: string) {
-  if (platform === "weixin" || platform === "bilibili") return [title];
+  if (platform === "weixin" || platform === "bilibili" || platform === "kuaishou") return [title];
   // 抖音作品管理列表会完整渲染标题（自动化输入即 ≤30 字整题），且同一账号
   // 常有“今日开源热点趋势项目推荐：XXX”这类同前缀系列旧作：短前缀候选会
   // 命中旧作造成假“发布成功”（2026-10-25 microduck 实证：页面全文无

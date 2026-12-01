@@ -1,7 +1,16 @@
 import "./local-paths";
-import { app, BrowserWindow, dialog, ipcMain, Menu, WebContentsView } from "electron";
+import {registerUpdates} from "./software-update";
+import { app, BrowserWindow, dialog, ipcMain, Menu, shell, WebContentsView } from "electron";
 import { validateBaijiahaoDraft } from "./baijiahao";
+import {requireBaijiahaoDeclaration} from '../shared/baijiahao-declaration';
 import { prepareBaijiahaoCover } from "./baijiahao-cover";
+import { findSuccessfulPublication, recoverInterruptedTask, PublishTaskQueue } from "./publish-dedup";
+import {readVideoVersion} from "./video-version";
+import {accountPublishFlow, legacyVideoChanged, protectedStatuses, publicationIssues, type PublishInput} from '../shared/publish-flow';
+import {PublishFlowDispatcher} from './publish-flow-dispatch';
+import {REVIEW_SHUTDOWN_MESSAGE} from './review-sessions';
+import { draftForPlatform, parsePlatformOptions } from '../shared/platform-options';
+import { validatePublishAt } from '../shared/publish-schedule';
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
@@ -13,6 +22,10 @@ import { resolveFfmpegBinary } from "./ffmpeg";
 import { JsonStore } from "./store";
 import { BrowserManager, chromeUserAgent } from "./browser-manager";
 import { InboxManager } from './inbox-manager';
+import { TeamStatsManager } from './team-manager';
+import { TeamServiceClient } from './team-service-client';
+import type { TeamConnect, TeamViewerPlatform } from '../shared/team-stats';
+import type {PostIdentity,SaveProduction} from '../shared/team-production';
 import { InboxTray } from './inbox-tray';
 import type { InboxKind } from '../shared/inbox';
 import { attachWindowDiagnostics } from "./runtime-guard";
@@ -35,6 +48,7 @@ const dir = path.dirname(fileURLToPath(import.meta.url));
 let win: BrowserWindow | null = null;
 let browsers: BrowserManager | null = null;
 let inbox: InboxManager | null = null;
+let team: TeamStatsManager | null = null;
 let inboxTray: InboxTray | null = null;
 let quittingAfterSessionFlush = false;
 const store = new JsonStore();
@@ -614,6 +628,10 @@ async function createWindow() {
     },
   });
   attachWindowDiagnostics(win);
+  if(!team){
+    team=new TeamStatsManager(new TeamServiceClient(),()=>store.get().drafts,()=>{if(win&&!win.isDestroyed())win.webContents.send('team:changed')},undefined,()=>store.get().accounts);
+    await team.load();
+  }
   if(!inbox){
     inbox=new InboxManager(()=>store.get().accounts,()=>{if(win&&!win.isDestroyed())win.webContents.send('inbox:changed');inboxTray?.refresh()},()=>{if(win){if(win.isMinimized())win.restore();win.show();win.focus();win.webContents.send('inbox:show')}});
     await inbox.load();
@@ -636,6 +654,7 @@ async function createWindow() {
   if(!process.env.MULTIPUBLISH_LOCAL_SMOKE&&!process.env.MULTIPUBLISH_INBOX_QA){
     inboxTray=new InboxTray(win,inbox,()=>quittingAfterSessionFlush);
     inbox.start();
+    team.start();
   }
   win.on("closed", () => {
     // Windows exits after its last window closes. Keep the browser manager alive
@@ -648,21 +667,32 @@ async function createWindow() {
   });
 }
 function ipc() {
+  const taskQueue = new PublishTaskQueue();
+  registerUpdates(()=>win,()=>!taskQueue.busy&&!store.get().tasks.some(t=>['awaiting_review','review_ready'].includes(t.status)));
+  const flowDispatcher = new PublishFlowDispatcher();
   /**
    * 执行单个发布任务：带 45 分钟硬超时。超时后强制中止自动化窗口并把
    * 任务标记为失败（可重试），避免任务永远停在"等待自动发布"
    * （2026-10-26 抖音任务卡死实证：CDP 调用在页面未就绪时永不返回）。
    */
-  const runTask = async (task: PublishTask, draft: PublishDraft) => {
-    const account = store
-      .get()
-      .accounts.find((x) => x.id === task.accountId);
-    if (!account) return;
-    const progress = async (status: any, message: string) => {
+  const runTask = (requestedTask: PublishTask, _draft: PublishDraft, resumeReview=false) => taskQueue.run(requestedTask.accountId, requestedTask.id, async () => {
+    if(quittingAfterSessionFlush)return;
+    const data = store.get();
+    const task = data.tasks.find(x => x.id === requestedTask.id);
+    if (!task || ['success','scheduled','schedule_unconfirmed','submission_unconfirmed'].includes(task.status)) return;
+    const draft = data.drafts.find(x => x.id === task.draftId);
+    const account = data.accounts.find(x => x.id === task.accountId);
+    if (!account || !draft) return;
+    if(['awaiting_review','review_ready'].includes(task.status)&&!resumeReview)return;
+    let settled=false;
+    let submitting=resumeReview || !!task.submitStartedAt;
+    const uncertain=draft.publishAt?'schedule_unconfirmed':'submission_unconfirmed';
+    const save = async (status: PublishTask['status'], message: string) => {
       await store.update((d) => {
         const current = d.tasks.find((x) => x.id === task.id);
         if (current)
           Object.assign(current, {
+            ...(submitting && !current.submitStartedAt ? {submitStartedAt:new Date().toISOString()} : {}),
             status,
             message,
             updatedAt: new Date().toISOString(),
@@ -670,31 +700,89 @@ function ipc() {
       });
       win?.webContents.send("data:changed");
     };
+    const progress = async (status: PublishTask['status'], message: string) => {
+      if(settled && status==='publishing' && store.get().tasks.find(t=>t.id===task.id)?.status==='publishing' && browsers!.reviews.has(task.id))return;
+      if(settled) throw Error('发布任务已结束');
+      if(status==='publishing') submitting=true;
+      await save(status,message);
+    };
+    if(!resumeReview&&draft.type==='video'&&draft.mediaPaths.length){
+      try{
+        const actual=await readVideoVersion(draft.mediaPaths[0]);
+        if(!draft.videoVersion){
+          if(actual.modifiedAt>Date.parse(draft.createdAt))throw Error('原视频文件在这条旧记录之后修改过，请返回发布表单选择当前版本');
+          await store.update(d=>{const original=d.drafts.find(v=>v.id===draft.id);if(original)original.videoVersion=actual});
+          draft.videoVersion=actual;
+        }
+        if(actual.sha256!==draft.videoVersion.sha256)throw Error('视频已被替换，请回到发布表单选择新版视频');
+      }catch(error){await save('failed',String(error));return}
+    }
+    const successful = findSuccessfulPublication(data, task, draft);
+    if (successful) {
+      await progress(successful.status, '同一账号、同一视频文件已有成功或提交记录，已跳过重复提交；原记录：' + successful.id);
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const result = await Promise.race([
-        browsers!.autoPublish(account, draft, progress),
+        resumeReview ? browsers!.reviews.resume(task.id) :
+          draft.platformOptions?.[account.platform]?.advancedFeatures?.length
+            ? browsers!.prepareReview(task.id,account,draft,progress)
+            : browsers!.reviews.accountTask(account.id)
+              ? Promise.reject(new Error('此账号还有高级编辑任务，请先完成或取消原任务'))
+              : browsers!.autoPublish(account, draft, progress),
         new Promise<null>((resolve) =>
-          setTimeout(() => resolve(null), 45 * 60 * 1000),
+          timer = setTimeout(() => resolve(null), 45 * 60 * 1000),
         ),
       ]);
+      settled=true;
       if (!result) {
+        await save(submitting?uncertain:'failed', submitting?'提交后等待超时，请先在平台作品管理核对结果。':'提交前等待超时，可在发布记录重试。');
         await browsers!.abortPublish(account.id);
-        await progress(
-          "failed",
-          "发布超时（45 分钟未返回结果），已终止自动化窗口，可点“重新发布”重试",
-        );
         return;
       }
-      await progress(result.status, result.message);
+      const ambiguous=submitting&&['manual_required','failed'].includes(result.status);
+      const finalStatus=['success','scheduled','manual_required','failed','schedule_unconfirmed','submission_unconfirmed','awaiting_review','review_expired'].find(status=>status===result.status) as PublishTask['status']|undefined;
+      if(!finalStatus)throw Error('发布流程返回未知状态');
+      await save(ambiguous?uncertain:finalStatus, ambiguous?'本次已进入提交流程，平台结果待核对。'+result.message.replace(/未发布请点重新发布/g,'请先核对平台记录'):result.message);
     } catch (error) {
-      await progress(
-        "failed",
-        "自动发布任务异常：" +
-          (error instanceof Error ? error.message : String(error)),
-      );
+      settled=true;
+      await save(submitting?uncertain:error instanceof Error&&error.message===REVIEW_SHUTDOWN_MESSAGE?'review_expired':'failed',
+        '发布任务中断：'+(error instanceof Error?error.message:String(error))+(submitting?'。请先在平台作品管理核对结果。':''));
+    } finally {
+      if (timer) clearTimeout(timer);
     }
-  };
+  });
   ipcMain.handle("data:get", () => store.get());
+  const teamApi=(e:Electron.IpcMainInvokeEvent)=>{
+    if(!team||!win||e.sender!==win.webContents||e.senderFrame!==e.sender.mainFrame)throw Error('统计功能仅在助手主窗口可用');
+    return team;
+  };
+  ipcMain.handle('team:get',e=>teamApi(e).get());
+  ipcMain.handle('team:production:save',(e,input:SaveProduction)=>teamApi(e).saveProduction(input));
+  ipcMain.handle('team:production:assign',(e,post:PostIdentity,id:string)=>teamApi(e).assignProduction(post,id));
+  ipcMain.handle('team:production:remove',(e,id:string)=>teamApi(e).removeProduction(id));
+  ipcMain.handle('team:work:open',(e,post:PostIdentity)=>teamApi(e).openWork(post));
+  ipcMain.handle('team:guide',(e,platform:string)=>{
+    teamApi(e);
+    if(platform==='kuaishou')return shell.openExternal('https://open.kuaishou.com/platformDocs/newGuide/login.html');
+    if(platform==='douyin')return shell.openExternal('https://developer.open-douyin.com/docs/resource/zh-CN/mini-app/introduction/capabilities');
+    throw Error('未找到对应的官方说明');
+  });
+  ipcMain.handle('team:configure',(e,address:string,key:string)=>teamApi(e).configure(address,key));
+  ipcMain.handle('team:invite-action',(e,id:string,action:'qr'|'copy')=>teamApi(e).inviteAction(id,action));
+  ipcMain.handle('team:public-viewer',(e,id:string,platform?:TeamViewerPlatform)=>teamApi(e).setViewer(id,platform));
+  ipcMain.handle('team:viewer-profile',(e,id:string)=>teamApi(e).openViewerProfile(id));
+  ipcMain.handle('team:add',(e,input:TeamConnect)=>teamApi(e).add(input));
+  ipcMain.handle('team:authorize',(e,id:string)=>teamApi(e).authorize(id));
+  ipcMain.handle('team:sync',(e,id:string)=>teamApi(e).sync(id));
+  ipcMain.handle('team:rename',(e,id:string,name:string)=>teamApi(e).rename(id,name));
+  ipcMain.handle('team:remove',(e,id:string)=>teamApi(e).remove(id));
+  ipcMain.handle('team:folder',async e=>{
+    const manager=teamApi(e);
+    const choice=await dialog.showOpenDialog(win!,{title:'选择工作成片文件夹',properties:['openDirectory']});
+    if(!choice.canceled&&choice.filePaths[0])await manager.setFolder(choice.filePaths[0]);
+  });
   ipcMain.handle("app:version", () => app.getVersion());
   const inboxApi=()=>{if(!inbox)throw new Error('消息中心尚未就绪');return inbox};
   ipcMain.handle('inbox:get',()=>inboxApi().get());
@@ -763,6 +851,7 @@ function ipc() {
         store.get().accounts.find((x) => x.id === id),
       ),
   );
+  ipcMain.handle("video:version",(_e,file:string)=>readVideoVersion(file));
   ipcMain.handle("video:cover", async (_e, videoPath: string) => {
     try {
       return { ok: true, ...(await extractVideoCover(videoPath)) };
@@ -788,11 +877,34 @@ function ipc() {
       return r.canceled ? [] : r.filePaths;
     },
   );
-  ipcMain.handle(
-    "publish:create",
-    async (_e, draft: Omit<PublishDraft, "id" | "createdAt">) => {
+  const createPublish = async (draft: Omit<PublishDraft, "id" | "createdAt">) => {
+      if(draft.type==='video'&&draft.mediaPaths.length){
+        const version=await readVideoVersion(draft.mediaPaths[0]);
+        if(draft.videoVersion&&draft.videoVersion.sha256!==version.sha256)throw Error('选中的视频已更新，请核对后重新提交');
+        draft.videoVersion=version;
+        const history=store.get();
+        if(history.tasks.some(t=>draft.accountIds.includes(t.accountId)&&protectedStatuses.includes(t.status)&&history.drafts.some(old=>old.id===t.draftId&&legacyVideoChanged(old,draft)))){
+          const choice=await dialog.showMessageBox({type:'question',buttons:['返回核对','确认是新版视频'],defaultId:0,cancelId:0,message:'此路径有旧版助手的提交记录，文件后来有过修改。请确认当前内容确实是要另发的新版本。'});
+          if(choice.response!==1)throw Error('已取消提交');
+        }
+      }
+      for(const id of draft.accountIds){
+        const account=store.get().accounts.find(a=>a.id===id);
+        if(!account)throw Error('账号不存在');
+        const issues=publicationIssues(draft,account);
+        if(issues.length)throw Error(issues.join('；'));
+      }
+      if(!draft.accountIds.length)throw Error('请选择账号');
+      for(const file of [...draft.mediaPaths,...(draft.coverPath?[draft.coverPath]:[]),...Object.values(draft.platformOptions||{}).flatMap(o=>o?.coverPath?[o.coverPath]:[])]){
+        if(!(await fs.stat(file).catch(()=>undefined))?.isFile())throw Error('文件不存在，请重新选择：'+file);
+      }
+      draft.platformOptions = parsePlatformOptions(draft.platformOptions);
+      if(draft.type!=='video'&&Object.values(draft.platformOptions||{}).some(o=>o?.advancedFeatures?.length))throw Error('高级编辑当前仅用于视频');
+      const selectedPlatforms = new Set(store.get().accounts.filter(a => draft.accountIds.includes(a.id)).map(a => a.platform));
+      draft.publishAt = validatePublishAt(draft.publishAt, [...selectedPlatforms], draft.type);
+      if (draft.platformOptions) draft.platformOptions = Object.fromEntries(Object.entries(draft.platformOptions).filter(([platform]) => selectedPlatforms.has(platform as PublishTask['platform'])));
       const hasBaijiahao = store.get().accounts.some(a => a.platform === 'baijiahao' && draft.accountIds.includes(a.id));
-      if (hasBaijiahao) validateBaijiahaoDraft(draft);
+      if (hasBaijiahao) { validateBaijiahaoDraft(draftForPlatform(draft, 'baijiahao')); requireBaijiahaoDeclaration(draft); }
       if (draft.type === "video" && draft.mediaPaths[0] && !draft.coverPath) {
         try {
           draft.coverPath = (await extractVideoCover(draft.mediaPaths[0])).path;
@@ -801,9 +913,10 @@ function ipc() {
         }
       }
       if (hasBaijiahao) {
-        if (!draft.coverPath) throw new Error('百家号需要封面，请先选择封面或重新提取首帧');
+        const baijiahaoCover = draftForPlatform(draft, 'baijiahao').coverPath;
+        if (!baijiahaoCover) throw new Error('百家号需要封面，请先选择封面或重新提取首帧');
         draft.baijiahaoCoverPath = await prepareBaijiahaoCover(
-          draft.coverPath, path.join(app.getPath('userData'), 'covers'), getFfmpegBinary,
+          baijiahaoCover, path.join(app.getPath('userData'), 'covers'), getFfmpegBinary,
         );
       }
       const now = new Date().toISOString(),
@@ -818,7 +931,7 @@ function ipc() {
               draftId: created.id,
               accountId: id,
               platform: a.platform,
-              title: created.title,
+              title: draftForPlatform(created, a.platform).title,
               status: "pending",
               message: "等待自动发布",
               createdAt: now,
@@ -826,14 +939,91 @@ function ipc() {
             });
         }
       });
-    },
-  );
+    };
+  ipcMain.handle('publish:create',(_e,draft)=>createPublish(draft));
+  ipcMain.handle('publish:continue',async(_e,input:PublishInput)=>{
+    if(!Array.isArray(input.accountIds)||!input.accountIds.length)throw Error('请选择账号');
+    if(input.type==='video'&&input.mediaPaths.length){
+      const actual=await readVideoVersion(input.mediaPaths[0]);
+      if(input.videoVersion&&input.videoVersion.sha256!==actual.sha256)throw Error('视频文件已更新，请核对后重新提交');
+      input.videoVersion=actual;
+    }
+    const outcomes=await flowDispatcher.dispatch(input.accountIds,id=>{
+      const data=store.get(),account=data.accounts.find(a=>a.id===id);
+      if(!account)throw Error('账号不存在');
+      return accountPublishFlow(data,input,account);
+    },async flow=>{
+      const data=store.get(),account=data.accounts.find(a=>a.id===flow.accountId)!;
+      if(flow.action==='resume'){
+        const task=flow.task!;
+        if(!browsers!.reviews.has(task.id)){
+          await reviewStatus(task.id,'review_expired','编辑会话已结束，尚未提交。请重新上传并检查高级设置。');
+          throw Error('编辑会话已结束，请重新准备');
+        }
+        await reviewStatus(task.id,'publishing','正在提交已确认的设置，请勿重复操作');
+        void runTask(task,data.drafts.find(d=>d.id===task.draftId)!,true).catch(console.error);
+        return;
+      }
+      const previous=flow.action==='reprepare'?data.drafts.find(d=>d.id===flow.task!.draftId):undefined;
+      const source=previous?{...input,platformOptions:{...input.platformOptions,[account.platform]:{
+        ...previous.platformOptions?.[account.platform],...input.platformOptions?.[account.platform],
+        advancedFeatures:input.platformOptions?.[account.platform]?.advancedFeatures?.length?input.platformOptions[account.platform]!.advancedFeatures:previous.platformOptions?.[account.platform]?.advancedFeatures,
+      }}}:input;
+      const draft:PublishInput={...source,accountIds:[account.id],platformOptions:{[account.platform]:source.platformOptions?.[account.platform]||{}}};
+      const created=await createPublish(draft),saved=created.drafts[0],task=created.tasks.find(t=>t.draftId===saved.id)!;
+      void runTask(task,saved).catch(console.error);
+    });
+    return {data:store.get(),outcomes};
+  });
+  ipcMain.handle('review:prepare',async(_e,draft:Omit<PublishDraft,'id'|'createdAt'>)=>{
+    if(draft.type!=='video'||draft.accountIds.length!==1)throw Error('高级编辑一次准备一个视频账号');
+    const account=store.get().accounts.find(a=>a.id===draft.accountIds[0]);
+    if(!account||!draft.platformOptions?.[account.platform]?.advancedFeatures?.length)throw Error('请选择高级编辑项目');
+    if(browsers!.reviews.accountTask(account.id))throw Error('此账号已有编辑任务，请在账号下方继续编辑或先取消');
+    const data=await createPublish(draft),saved=data.drafts[0],task=data.tasks.find(t=>t.draftId===saved.id)!;
+    void runTask(task,saved).catch(error=>console.error('review-prepare',String(error)));
+    return data;
+  });
+  const reviewTask=(id:string)=>{
+    const data=store.get(),task=data.tasks.find(t=>t.id===id);
+    if(!task||!['awaiting_review','review_ready'].includes(task.status))throw Error('任务不在高级编辑待确认状态');
+    return task;
+  };
+  const reviewStatus=(id:string,status:PublishTask['status'],message:string)=>store.update(d=>{
+    const task=d.tasks.find(t=>t.id===id);if(task)Object.assign(task,{status,message,updatedAt:new Date().toISOString()});
+  }).then(data=>{win?.webContents.send('data:changed');return data});
+  ipcMain.handle('review:open',async(_e,id:string)=>{
+    reviewTask(id);await browsers!.reviews.show(id);
+    return reviewStatus(id,'awaiting_review','正在编辑平台设置。保存封面、章节等编辑结果后，返回助手点击“确认设置”。');
+  });
+  ipcMain.handle('review:approve',async(_e,id:string)=>{
+    reviewTask(id);
+    try{await browsers!.reviews.approve(id)}catch(error){
+      return reviewStatus(id,browsers!.reviews.has(id)?'awaiting_review':'review_expired','确认未通过：'+(error instanceof Error?error.message:String(error)));
+    }
+    return reviewStatus(id,'review_ready','高级编辑已确认，尚未提交。点击本账号“发布此平台”，或底部批量继续。');
+  });
+  ipcMain.handle('review:cancel',async(_e,id:string)=>{
+    reviewTask(id);await browsers!.reviews.cancel(id);
+    return reviewStatus(id,'failed','已取消高级编辑，未提交视频。可重新准备。');
+  });
+  ipcMain.handle('review:publish',async(_e,ids:string[])=>{
+    if(!Array.isArray(ids)||!ids.length||ids.some(id=>typeof id!=='string'))throw Error('请选择已确认的高级编辑任务');
+    for(const id of [...new Set(ids)]){
+      const task=store.get().tasks.find(t=>t.id===id);
+      if(!task||task.status!=='review_ready')continue;
+      if(!browsers!.reviews.has(id)){await reviewStatus(id,'review_expired','编辑会话已结束，尚未提交。请重新准备。');continue}
+      await reviewStatus(id,'publishing','正在提交已确认的设置，请勿重复操作');
+      void runTask(task,store.get().drafts.find(d=>d.id===task.draftId)!,true).catch(console.error);
+    }
+    return store.get();
+  });
   ipcMain.handle("publish:auto", async (_e, draftId: string) => {
     const draft = store.get().drafts.find((x) => x.id === draftId);
     if (!draft) throw new Error("发布内容不存在");
     const tasks = store
       .get()
-      .tasks.filter((x) => x.draftId === draftId && x.status !== "success");
+      .tasks.filter((x) => x.draftId === draftId && !['success','scheduled','schedule_unconfirmed','submission_unconfirmed'].includes(x.status));
     // 2026-11-07 更正：一度改为串行，结果 5 平台排队、半小时才轮到
     // 第 2 个（MNN 批次实证）。真正导致交互失效的是离屏不可见窗口，
     // 已在 autoPublish 改为屏幕内可见。并发度恢复为 3，可用环境变量调整。
@@ -868,10 +1058,13 @@ function ipc() {
       task = data.tasks.find((x) => x.id === id),
       account = data.accounts.find((x) => x.id === task?.accountId);
     if (!task || !account) throw new Error("任务或账号不存在");
+    if(['awaiting_review','review_ready'].includes(task.status))throw Error('请使用“打开高级编辑”，避免重新打开空白发布页');
+    if(['success','scheduled','schedule_unconfirmed','submission_unconfirmed'].includes(task.status))throw new Error('该任务已提交或结果待核对，请从账号管理进入平台作品管理查看，勿重复发布');
+    if (['pending','opening','uploading','publishing'].includes(task.status)) throw Error('该账号正在处理发布任务');
     await browsers?.show(account, "publish");
     return store.update((d) => {
       const t = d.tasks.find((x) => x.id === id);
-      if (t)
+      if (t && ['manual_required','review_expired','failed'].includes(t.status))
         Object.assign(t, {
           status: "manual_required",
           message: "官方发布页已打开，请检查并完成发布",
@@ -882,9 +1075,9 @@ function ipc() {
   ipcMain.handle("task:complete", (_e, id: string) =>
     store.update((d) => {
       const t = d.tasks.find((x) => x.id === id);
-      if (t)
+      if (t && ['manual_required','schedule_unconfirmed','submission_unconfirmed'].includes(t.status))
         Object.assign(t, {
-          status: "success",
+          status: t.status==='schedule_unconfirmed'?'scheduled':'success',
           message: "发布成功",
           updatedAt: new Date().toISOString(),
         });
@@ -893,8 +1086,9 @@ function ipc() {
   ipcMain.handle("task:fail", (_e, id: string, reason: string) =>
     store.update((d) => {
       const t = d.tasks.find((x) => x.id === id);
-      if (t)
+      if (t && ['manual_required','schedule_unconfirmed','submission_unconfirmed'].includes(t.status))
         Object.assign(t, {
+          submitStartedAt: undefined,
           status: "failed",
           message: reason || "发布失败，未填写原因",
           updatedAt: new Date().toISOString(),
@@ -927,6 +1121,9 @@ app.whenReady().then(async () => {
   }
   if (await runCoverSelfTest()) return;
   const recovery = await store.load();
+  if (store.get().tasks.some(t=>['pending','opening','uploading','publishing','awaiting_review','review_ready'].includes(t.status))) {
+    await store.update(d=>{for(const task of d.tasks) recoverInterruptedTask(task,d.drafts.find(v=>v.id===task.draftId))});
+  }
   if (recovery.warning) console.warn(recovery.warning);
   if(process.env.MULTIPUBLISH_BAIJIAHAO_PROBE){
     const {runBaijiahaoProbe}=await import('./baijiahao-probe');
@@ -946,7 +1143,7 @@ app.whenReady().then(async () => {
   await createWindow();
   if (process.env.MULTIPUBLISH_LOCAL_SMOKE && win) {
     const { localSmoke } = await import('./local-smoke');
-    await localSmoke(win, process.env.MULTIPUBLISH_LOCAL_SMOKE);
+    await localSmoke(win, process.env.MULTIPUBLISH_LOCAL_SMOKE, browsers || undefined);
     return;
   }
   app.on("activate", () => {
@@ -961,7 +1158,7 @@ app.on("before-quit", (event) => {
   event.preventDefault();
   quittingAfterSessionFlush = true;
   inboxTray?.destroy();inboxTray=null;
-  void Promise.allSettled([browsers?.destroy(),inbox?.destroy()]).finally(() => {
+  void Promise.allSettled([browsers?.destroy(),inbox?.destroy(),team?.stop()]).finally(() => {
     browsers = null;
     inbox = null;
     app.quit();

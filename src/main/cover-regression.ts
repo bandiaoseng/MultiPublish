@@ -32,7 +32,7 @@ export async function runCoverRegression(window: BrowserWindow) {
   })()`);
   const accountIds = initial.accounts.map(a => a.id);
   const create = async (coverPath?: string) => {
-    const draft = { type: 'video', title: '磷酸二氢钾搭配本地测试', description: '', topics: [], mediaPaths: [video], coverPath, accountIds };
+    const draft = { type: 'video', title: '磷酸二氢钾搭配本地测试', description: '', topics: [], mediaPaths: [video], coverPath, accountIds,platformOptions:{baijiahao:{baijiahaoDeclaration:'none'}} };
     const saved = await js<AppData>(`window.multiPublish.createPublish(${JSON.stringify(draft)})`);
     const result = saved.drafts[0];
     if (saved.tasks.filter(t => t.draftId === result.id).length !== accountIds.length) throw new Error('未生成全部平台任务');

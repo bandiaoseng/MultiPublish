@@ -9,10 +9,20 @@ import type {
   TaskStatus,
 } from "../shared/types";
 import { platformMap } from "../shared/platforms";
-import { backendTitleCandidates, publishUploadTimeout } from "./publish-verification";
+import { draftForPlatform } from '../shared/platform-options';
+import {observePublicationReceipt,managerSnapshot} from "./manager-publication";
+import { publishUploadTimeout, publicationTitle } from "./publish-verification";
+import {guardKuaishouPublication} from './kuaishou-publication-electron';
+import {kuaishouCoverRequestError} from './kuaishou-publication';
 import { baijiahaoLoginState, electronBaijiahaoIO, publishBaijiahao } from "./baijiahao";
+import { publishNativeSchedule } from './native-schedule-electron';
+import { ensureXiaohongshuOriginal, finishWeixinOriginalConsent } from './original-declaration';
+import {ReviewSessions} from './review-sessions';
+import {createAdvancedReview} from './advanced-review-electron';
+import type {ReviewHandle} from './review-sessions';
+import { validatePublishAt } from '../shared/publish-schedule';
 import { supportsCustomCover } from './video-cover';
-import { applyVideoCover, verifyVideoCover } from './video-cover-electron';
+import { applyVideoCover, verifyVideoCover, verifySavedCoverImage } from './video-cover-electron';
 type AccountUpdate = { name?: string; loginStatus?: LoginStatus };
 type PublishProgress = (status: TaskStatus, message: string) => Promise<void>;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -102,6 +112,10 @@ const extractWeixinPostListTitles = (body: string) => {
   }
 };
 export class BrowserManager {
+  readonly reviews=new ReviewSessions();
+  async prepareReview(id:string,account:Account,draft:PublishDraft,progress:PublishProgress){
+    return this.reviews.start(id,account.id,park=>this.autoPublish(account,draft,progress,park));
+  }
   private views = new Map<string, WebContentsView>();
   private inspectTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private inspectVersions = new Map<string, number>();
@@ -352,7 +366,10 @@ export class BrowserManager {
     account: Account,
     draft: PublishDraft,
     progress: PublishProgress,
+    review?: (handle:ReviewHandle)=>Promise<void>,
   ) {
+    draft = draftForPlatform(draft, account.platform);
+    if(draft.publishAt){try{validatePublishAt(draft.publishAt,[account.platform],draft.type,Date.now(),2)}catch(error){return {status:'manual_required' as const,message:String(error)}}}
     // 先把任务从"等待自动发布"推进到可见状态：后续任何卡点都会在界面上
     // 反映出停在哪一步，而不是永远停在 pending。
     await progress(
@@ -407,6 +424,10 @@ export class BrowserManager {
     automationWindow.showInactive();
     this.automationWindows.set(account.id, automationWindow);
     const wc = automationWindow.webContents;
+    const publisherDebugger=wc.debugger, publisherId=wc.id;
+    let receipt:Awaited<ReturnType<typeof observePublicationReceipt>>|undefined;
+    let submittedAt=0;
+    let kuaishouReceipt:Awaited<ReturnType<typeof guardKuaishouPublication>>|undefined;
     wc.setUserAgent(chromeUserAgent);
     wc.setAudioMuted(true);
     let weixinDiagnosticListener:
@@ -491,8 +512,9 @@ export class BrowserManager {
           }
           throw new Error(kind === 'video' ? '百家号视频上传控件未找到' : '百家号封面图片上传控件未找到');
         }, progress);
+        if(review)io.beforeSubmit=async()=>review(await createAdvancedReview(automationWindow,account.platform,draft));
         const result = await publishBaijiahao(io, draft);
-        if (result.status !== 'success') {
+        if (result.status !== 'success' && result.status !== 'scheduled') {
           const evidence = await this.captureFailure(wc, account.platform).catch(() => undefined);
           if (evidence) result.message += '；现场截图：' + evidence;
         }
@@ -2009,10 +2031,12 @@ export class BrowserManager {
       // "原创已勾选"还是"未找到控件"，不再需要靠猜。
       const declarationNotes: string[] = [];
       const coverEvidence: string[] = [];
+      let confirmedCoverKey = '';
       if (draft.coverPath && supportsCustomCover(account.platform)) {
         await progress('uploading', '正在上传并确认' + platformMap[account.platform].name + '自选封面');
         try {
           const cover = await applyVideoCover(wc, account.platform, draft.coverPath);
+          confirmedCoverKey = cover.coverKey;
           coverEvidence.push(...cover.evidence);
           declarationNotes.push(cover.message);
           await writeBrowserLog('custom-cover-confirmed ' + account.platform + ' variants=' + cover.variants.join(','));
@@ -2022,7 +2046,7 @@ export class BrowserManager {
         }
       }
       if (
-        draft.declareOriginal &&
+        (draft.declareOriginal === true || draft.platformOptions?.[account.platform]?.declareOriginal === false) &&
         ["douyin", "xiaohongshu", "weixin"].includes(account.platform)
       ) {
         if (account.platform === "douyin") {
@@ -2033,20 +2057,25 @@ export class BrowserManager {
             "抖音网页版发布页无声明原创开关（原创标识由平台自动判定，可在抖音App作品页查看）",
           );
         } else {
-          const result = await this.ensureCheckboxByText(
+          const result = account.platform==='xiaohongshu' ? await ensureXiaohongshuOriginal(wc,draft.declareOriginal===true) : await this.ensureCheckboxByText(
             wc,
             [/声明原创/, /原创声明/, /原创/],
             "declare-original " + account.platform,
+            3,
+            draft.declareOriginal === true,
           );
+          if (draft.platformOptions?.[account.platform]?.declareOriginal !== undefined && (!result.ok || result.checked !== draft.declareOriginal))
+            return {status:'manual_required' as const,message:'平台原创声明未能确认与你的选择一致，视频尚未提交，请打开发布页检查'};
+          if(account.platform==='weixin')await finishWeixinOriginalConsent(wc,draft.declareOriginal===true);
           if (result.ok && result.checked)
             declarationNotes.push("已勾选声明原创");
           else if (result.ok)
-            declarationNotes.push("声明原创开关已处于勾选状态");
+            declarationNotes.push("未勾选声明原创");
           else
             declarationNotes.push(
               "未找到声明原创控件（账号可能无原创声明权益）",
             );
-          if (account.platform === "xiaohongshu") {
+          if (account.platform === "xiaohongshu" && !review) {
             // 原创声明的权威生效方式：发布请求体注入。2026-10-28 取证：
             // 手动勾选原创的发布请求 common.business_binds 内含
             // optionRelationList=[{type:"ORIGINAL_STATEMENT",...}]，而自动
@@ -2055,11 +2084,12 @@ export class BrowserManager {
             // 模式），不依赖任何 UI 控件。bizId 取自用户手动发布的真实请求。
             const originalPatch =
               "((flag)=>{try{if(window.__multipublishOriginalPatch)return 'already';" +
-              "const patchBody=(flag)=>(body)=>{if(!flag||typeof body!=='string')return body;" +
+              "const patchBody=(flag)=>(body)=>{if(typeof body!=='string')return body;" +
               "try{const data=JSON.parse(body);const binds=data&&data.common&&data.common.business_binds;" +
               "if(typeof binds!=='string')return body;const parsed=JSON.parse(binds);" +
               "if(!Array.isArray(parsed.optionRelationList))parsed.optionRelationList=[];" +
-              "if(!parsed.optionRelationList.some(o=>o&&o.type==='ORIGINAL_STATEMENT')){" +
+              "if(!flag)parsed.optionRelationList=parsed.optionRelationList.filter(o=>o?.type!=='ORIGINAL_STATEMENT');" +
+              "if(flag&&!parsed.optionRelationList.some(o=>o&&o.type==='ORIGINAL_STATEMENT')){" +
               "parsed.optionRelationList.push({type:'ORIGINAL_STATEMENT',relationList:[{bizType:'ORIGINAL_STATEMENT',bizId:'62b2da320000000019022923',extraInfo:'{}'}]})}" +
               "data.common.business_binds=JSON.stringify(parsed);return JSON.stringify(data)}catch{return body}};" +
               "const patch=patchBody(flag);" +
@@ -2068,7 +2098,7 @@ export class BrowserManager {
               "return fetch0.call(window,input,init)};" +
               "const open0=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(method,url){this.__mpUrl=String(url);return open0.apply(this,arguments)};" +
               "const send0=XMLHttpRequest.prototype.send;XMLHttpRequest.prototype.send=function(body){if(/web_api\\/sns\\/v2\\/note(\\?|$)/.test(this.__mpUrl||''))body=patch(body);return send0.call(this,body)};" +
-              "window.__multipublishOriginalPatch=true;return 'installed'}catch(error){return String(error)}})(true)";
+              "window.__multipublishOriginalPatch=true;return 'installed'}catch(error){return String(error)}})("+JSON.stringify(draft.declareOriginal===true)+")";
             const frames = [wc.mainFrame, ...wc.mainFrame.framesInSubtree];
             const patchResults = await Promise.all(
               frames.map((frame) =>
@@ -2110,7 +2140,17 @@ export class BrowserManager {
         const screenshot=await this.captureFailure(wc,account.platform).catch(()=>'');
         return {status:'manual_required' as const,message:'发布前自选封面预览发生变化，视频尚未提交，请核对封面'+(screenshot?'；现场截图：'+screenshot:'')};
       }
-      await progress("publishing", "正在提交发布");
+      if(review)await review(await createAdvancedReview(automationWindow,account.platform,draft));
+      if(account.platform==='kuaishou'&&draft.coverPath&&!review){
+        if(!confirmedCoverKey||!await verifySavedCoverImage(wc,'kuaishou','default',draft.coverPath))return {status:'manual_required' as const,message:'快手自选封面在提交前未通过图片核对，视频尚未提交，请重新选择封面'};
+      }
+      const coverRequestCheck=account.platform==='kuaishou'&&draft.coverPath&&!review?(body:string)=>kuaishouCoverRequestError(body,confirmedCoverKey):undefined;
+      const startSubmit=()=>progress("publishing","正在提交发布");
+      if(draft.publishAt)return await publishNativeSchedule(wc,account.platform,draft.publishAt,coverRequestCheck,startSubmit);
+      if(account.platform==='kuaishou')kuaishouReceipt=await guardKuaishouPublication(wc,!review?confirmedCoverKey:'');
+      receipt=await observePublicationReceipt(wc,account.platform);
+      await startSubmit();
+      submittedAt=Date.now();
       let clicked = false,
         clickDiagnostics = "";
       if (account.platform === "xiaohongshu") {
@@ -2696,25 +2736,29 @@ export class BrowserManager {
                 ? 120000
                 : 120000,
       );
+      if((account.platform==='kuaishou'?kuaishouReceipt?.accepted:receipt.accepted()))
+        return {status:'success' as const,message:'平台已明确受理本次提交。'+declarationNotes.join('、')};
       if (result.challenge)
         return { status: "manual_required" as const, message: result.message };
-      if (!result.success && result.message)
+      if(kuaishouReceipt?.blocked&&!kuaishouReceipt.forwarded)return {status:'manual_required' as const,message:kuaishouReceipt.error};
+      if (!result.success && result.message && !kuaishouReceipt?.forwarded)
         return { status: "failed" as const, message: result.message };
       const verified = await this.verifyPublishedTitle(
         wc,
         account.platform,
-        draft.title,
+        kuaishouReceipt?.caption || publicationTitle(account.platform,draft),
         // 抖音：点击发布后平台还要转码处理，作品要几分钟后才出现在
         // 内容管理列表（2026-11-03 实证：180 秒窗口内列表一直没有
         // 目标作品，任务被误判失败而实际发布成功）。5 分钟窗口仍不够
         // （2026-11-06 文心批次实证：发布点击正常、5 分钟到期时平台
         // 仍在转码），放宽到 10 分钟
         account.platform === "douyin" ? 600000 : 180000,
+        submittedAt,receipt.accepted,
       );
       const declarationSuffix = declarationNotes.length
         ? "；" + declarationNotes.join("、")
         : "";
-      if (verified.ok)
+      if (verified.ok && (!kuaishouReceipt || kuaishouReceipt.accepted))
         return {
           status: "success" as const,
           message:
@@ -2723,6 +2767,7 @@ export class BrowserManager {
             verified.url +
             declarationSuffix,
         };
+      if(account.platform==='kuaishou')return {status:'submission_unconfirmed' as const,message:'快手已尝试提交，但发布回执或作品列表尚未确认。请先核对官方作品管理，勿重复发布'+declarationSuffix};
       if (result.success) {
         if (account.platform === "douyin") {
           // 抖音点击发布后平台要转码处理，作品管理列表可能长时间不出现
@@ -2760,8 +2805,8 @@ export class BrowserManager {
         const lateVerified = await this.verifyPublishedTitle(
           wc,
           account.platform,
-          draft.title,
-          180000,
+          publicationTitle(account.platform,draft),
+          180000,submittedAt,receipt.accepted,
         );
         if (lateVerified.ok)
           return {
@@ -2806,7 +2851,7 @@ export class BrowserManager {
           wc,
           "bilibili",
           draft.title,
-          60000,
+          60000,submittedAt,receipt.accepted,
         ).catch(() => ({ ok: false, url: wc.getURL(), reason: "error" }));
         await writeBrowserLog(
           "bilibili-late-verify ok=" + String(lateVerify.ok),
@@ -2843,27 +2888,28 @@ export class BrowserManager {
         () => undefined,
       );
       return {
-        status: "failed" as const,
-        message: reason + (evidence ? "；现场截图：" + evidence : ""),
+        status: kuaishouReceipt?.forwarded ? "submission_unconfirmed" as const : "failed" as const,
+        message: (kuaishouReceipt?.forwarded?'快手请求已发送，请勿重复发布：':'') + reason + (evidence ? "；现场截图：" + evidence : ""),
       };
     } finally {
-      this.weixinRemoteUploadAt.delete(wc.id);
-      this.weixinUploadFailures.delete(wc.id);
-      this.weixinPublishPoints.delete(wc.id);
-      this.weixinPostCreateResults.delete(wc.id);
-      this.weixinPostCreateRequested.delete(wc.id);
-      this.weixinPostListTitles.delete(wc.id);
+      receipt?.close();
+      this.weixinRemoteUploadAt.delete(publisherId);
+      this.weixinUploadFailures.delete(publisherId);
+      this.weixinPublishPoints.delete(publisherId);
+      this.weixinPostCreateResults.delete(publisherId);
+      this.weixinPostCreateRequested.delete(publisherId);
+      this.weixinPostListTitles.delete(publisherId);
       if (weixinDiagnosticListener)
-        wc.debugger.removeListener("message", weixinDiagnosticListener);
+        publisherDebugger.removeListener("message", weixinDiagnosticListener);
       if (douyinNetworkListener) {
-        wc.debugger.removeListener("message", douyinNetworkListener);
-        await wc.debugger
+        publisherDebugger.removeListener("message", douyinNetworkListener);
+        await publisherDebugger
           .sendCommand("Network.disable")
           .catch(() => undefined);
       }
-      this.douyinPublishPosted.delete(wc.id);
+      this.douyinPublishPosted.delete(publisherId);
       if (xhsNetworkListener)
-        wc.debugger.removeListener("message", xhsNetworkListener);
+        publisherDebugger.removeListener("message", xhsNetworkListener);
       this.automationWindows.delete(account.id);
       await this.flushAccountSession(account.id, "publish-finished");
       if (!automationWindow.isDestroyed()) automationWindow.destroy();
@@ -4466,6 +4512,7 @@ export class BrowserManager {
     patterns: RegExp[],
     logTag: string,
     attempts = 3,
+    desired = true,
   ): Promise<{
     ok: boolean;
     checked?: boolean | null;
@@ -4589,6 +4636,8 @@ export class BrowserManager {
         if (found) attemptsLog.push({ round, frame: frame.url, ...found });
         continue;
       }
+      if (found.state === desired) return {ok:true,checked:desired,label:String(found.label || '')};
+      if (!desired && found.state == null) continue;
       // 阶段二：点击。优先用真实鼠标事件（Input.dispatchMouseEvent），
       // 平台自绘的 switch/卡片只响应 trusted 事件，el.click() 会被忽略。
       // 必须先 scrollIntoView：声明开关常在视口之外（22:16 批次实证：
@@ -4686,7 +4735,7 @@ export class BrowserManager {
       after = await readState();
       strategyLog.push({ strategy: "cdp-click", clicked, after, cls: verify?.cls });
       // 策略2：JS click（点击 label 或 input 本体）
-      if (after !== true) {
+      if (after !== desired) {
         clicked = (
           await frame
             .executeJavaScript(
@@ -4703,7 +4752,7 @@ export class BrowserManager {
       }
       // 策略3：原生 setter + change 事件——React 受控组件的标准驱动方式，
       // 直接绕过 DOM 点击的事件转发链路
-      if (after !== true) {
+      if (after !== desired) {
         clicked = (
           await frame
             .executeJavaScript(
@@ -4711,7 +4760,7 @@ export class BrowserManager {
               const input=el.matches('input')?el:(el.querySelector('input[type=checkbox]')||el.closest('label')?.querySelector('input[type=checkbox]'));
               if(!input)return false;
               const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'checked').set;
-              setter.call(input,true);
+              setter.call(input,${desired});
               input.dispatchEvent(new Event('click',{bubbles:true}));
               input.dispatchEvent(new Event('change',{bubbles:true}));
               return true;})()`,
@@ -4742,7 +4791,7 @@ export class BrowserManager {
       if (!clicked) continue;
       return {
         ok: true,
-        checked: after === true,
+        checked: after,
         label: typeof found.label === "string" ? found.label : undefined,
         frame: record.frame,
       };
@@ -5231,8 +5280,8 @@ export class BrowserManager {
       return;
     }
     const payload = JSON.stringify({
-      title,
-      description: draft.description,
+      title: platform==='kuaishou'?publicationTitle(platform,draft):title,
+      description: platform==='kuaishou'?publicationTitle(platform,draft):draft.description,
       tags: draft.topics,
       platform,
     });
@@ -5680,209 +5729,37 @@ export class BrowserManager {
     }
     return false;
   }
-  private async verifyPublishedTitle(
-    wc: Electron.WebContents,
-    platform: Account["platform"],
-    title: string,
-    timeout: number,
-  ) {
-    const managerUrls: Partial<Record<Account["platform"], string>> = {
-      douyin: "https://creator.douyin.com/creator-micro/content/manage",
-      kuaishou: "https://cp.kuaishou.com/article/manage/video",
-      xiaohongshu: "https://creator.xiaohongshu.com/",
-      toutiao: "https://mp.toutiao.com/profile_v4/manage/content/all",
-      bilibili: "https://member.bilibili.com/platform/upload-manager/article",
-      weixin: "https://channels.weixin.qq.com/platform/post/list",
+  private async verifyPublishedTitle(wc:Electron.WebContents,platform:Account['platform'],title:string,timeout:number,since=0,accepted=()=>false){
+    const urls:Partial<Record<Account['platform'],string>>={
+      douyin:'https://creator.douyin.com/creator-micro/content/manage',kuaishou:'https://cp.kuaishou.com/article/manage/video',
+      xiaohongshu:platform==='xiaohongshu'?xhsOriginFromUrl(wc.getURL())+'/new/note-manager':'',
+      toutiao:'https://mp.toutiao.com/profile_v4/manage/content/all',bilibili:'https://member.bilibili.com/platform/upload-manager/article',
+      weixin:'https://channels.weixin.qq.com/platform/post/list'
     };
-    const managerUrl =
-      platform === "xiaohongshu"
-        ? xhsOriginFromUrl(wc.getURL()) + "/"
-        : managerUrls[platform];
-    if (!managerUrl)
-      return {
-        ok: false,
-        url: wc.getURL(),
-        reason: platformMap[platform].name + "尚未配置后台标题验真",
-      };
-    if (platform === "weixin") {
-      try {
-        if (!wc.debugger.isAttached()) wc.debugger.attach("1.3");
-        await cdpWithTimeout(
-          wc.debugger.sendCommand("Page.enable"),
-          10000,
-          "weixin-page-enable",
-        );
-        await cdpWithTimeout(
-          wc.debugger.sendCommand("Page.addScriptToEvaluateOnNewDocument", {
-            source: weixinPostListRecorder,
-          }),
-          10000,
-          "weixin-post-list-recorder",
-        );
-      } catch (error) {
-        await writeBrowserLog(
-          "weixin-post-list-recorder-install-failed " + String(error),
-        );
-      }
-    }
-    const limit =
-      platform === "xiaohongshu"
-        ? 20
-        : platform === "douyin" || platform === "toutiao"
-          ? 30
-          : undefined;
-    const platformTitle = limit
-      ? Array.from(title).slice(0, limit).join("")
-      : title;
-    const normalize = (value: string) =>
-      value
-        .normalize("NFKC")
-        .toLowerCase()
-        .replace(/[^\p{L}\p{N}]+/gu, "");
-    const normalizedTitle = normalize(platformTitle);
-    const rawExpected = backendTitleCandidates(platform, platformTitle);
-    const expected = rawExpected.map(normalize).filter((value) => value.length >= 2);
-    const start = Date.now();
-    let lastUrl = "";
-    let lastSnapshot = "";
-    while (Date.now() - start < timeout) {
-      // 小红书必须直接进入笔记管理页：停留在创作者首页时，页面上的
-      // “最新笔记”卡片只是历史作品，会把旧作误判成新发布
-      // （2026-10-26 claude-seo 实证：快照 URL 是 /new/home，命中的是
-      // 首页里的 microdu 旧笔记）。
-      const targetUrl =
-        platform === "xiaohongshu"
-          ? xhsOriginFromUrl(wc.getURL()) + "/new/note-manager"
-          : managerUrl;
-      await wc.loadURL(targetUrl).catch((error) => {
-        if (!/ERR_ABORTED/.test(String(error))) throw error;
-      });
-      await sleep(7000);
-      if (platform === "xiaohongshu" && !/note-manager/.test(wc.getURL())) {
-        const opened = await this.clickSmallestByText(wc, "笔记管理");
-        if (!opened) {
-          const href = await wc
-            .executeJavaScript(
-              "(()=>{const link=[...document.querySelectorAll('a')].find(e=>(e.textContent||'').trim()==='笔记管理');return link?.href||''})()",
-            )
-            .catch(() => "");
-          if (href) await wc.loadURL(href);
-        }
-        await sleep(5000);
-      }
-      if (platform === "kuaishou" || platform === "douyin") {
-        await this.clickSmallestByText(wc, "已发布");
-        await sleep(4000);
-      }
-      const pollUntil = Math.min(start + timeout, Date.now() + 45000);
-      while (Date.now() < pollUntil) {
-        if (platform === "weixin") {
-          const evidence = (await Promise.all(
-            [wc.mainFrame, ...wc.mainFrame.framesInSubtree].map((frame) =>
-              frame
-                .executeJavaScript(
-                  "(()=>({url:location.href,entries:Array.isArray(window.__multipublishPostListEvidence)?window.__multipublishPostListEvidence:[]}))()",
-                )
-                .catch(() => ({ url: "", entries: [] })),
-            ),
-          )) as Array<{ url: string; entries: any[] }>;
-          const exactEvidence = [
-            ...(this.weixinPostListTitles.get(wc.id) || []),
-            ...evidence
-              .flatMap((item) => item.entries || [])
-              .flatMap((entry: any) => entry.titles || []),
-          ];
-          await writeBrowserLog(
-            "weixin-post-list-evidence " +
-              JSON.stringify({
-                entries: exactEvidence.length,
-                titles: exactEvidence.slice(0, 80),
-              }).slice(0, 12000),
-          );
-          if (exactEvidence.some((value: unknown) => value === title)) {
-            await writeBrowserLog("backend-title-verified " + JSON.stringify({
-              platform, title, url: wc.getURL(), source: "post_list",
-            }));
-            return { ok: true, url: wc.getURL() };
+    const target=urls[platform],limit=platform==='xiaohongshu'?20:['douyin','toutiao'].includes(platform)?30:undefined;
+    const expected=limit?Array.from(title).slice(0,limit).join(''):title;
+    const deadline=Date.now()+timeout;
+    if(target&&expected.trim())while(Date.now()<deadline){
+      if(accepted())return {ok:true,url:wc.getURL()};
+      await wc.loadURL(target).catch(error=>{if(!/ERR_ABORTED/.test(String(error)))throw error});
+      await sleep(2500);
+      if(platform==='douyin'||platform==='kuaishou')await this.clickSmallestByText(wc,'已发布');
+      const until=Math.min(deadline,Date.now()+45000);
+      while(Date.now()<until){
+        if(accepted())return {ok:true,url:wc.getURL()};
+        const page=await wc.executeJavaScript('('+managerSnapshot.toString()+')('+JSON.stringify(expected)+','+since+')').catch(()=>undefined);
+        if(page?.login)return {ok:false,url:wc.getURL(),reason:'作品管理要求重新登录'};
+        if(page?.matched&&new URL(page.url).origin===new URL(target).origin&&new URL(page.url).pathname.replace(/\/$/,'')===new URL(target).pathname){
+          if(platform==='xiaohongshu'||platform==='douyin'){
+            const original=await this.readOriginalDeclaration(wc,platform,expected).catch(()=>undefined);
+            if(original)await writeBrowserLog('original-declaration '+JSON.stringify(original));
           }
-        }
-        const snapshot = await wc
-          .executeJavaScript(
-            "(()=>{const all=root=>{const result=[];for(const e of root.querySelectorAll('*')){result.push(e);if(e.shadowRoot)result.push(...all(e.shadowRoot))}return result};const text=((document.body?.innerText||'')+' '+all(document).map(e=>e.shadowRoot?(e.shadowRoot.innerText||e.shadowRoot.textContent||''):'').join(' ')).slice(0,120000);return{url:location.href,text,login:/扫码登录|手机号登录|验证码登录|短信登录|密码登录|立即登录/.test(text)||location.pathname.includes('/login')||location.pathname.includes('/auth')}})()",
-          )
-          .catch(() => ({ url: wc.getURL(), text: "", login: false }));
-        lastUrl = snapshot.url;
-        lastSnapshot = snapshot.text;
-        if (snapshot.login)
-          return {
-            ok: false,
-            url: snapshot.url,
-            reason: platformMap[platform].name + "作品管理要求重新登录",
-          };
-        const normalizedText = normalize(snapshot.text);
-        const matchedRaw = rawExpected.find((value) =>
-          snapshot.text.includes(value),
-        );
-        const matchedNormalized = matchedRaw
-          ? undefined
-          : expected.find((value) => normalizedText.includes(value));
-        // URL 守卫：标题必须出现在作品管理页才算发布成功。投稿页本身
-        // 就含标题表单，loadURL 失败/被重定向时会把表单标题误判成已
-        // 发布（2026-11-04 B站 MIT 实证：verify 停在 upload/video/frame
-        // 却报了"已找到目标标题"的假成功）
-        const manageUrlPatterns: Partial<Record<Account["platform"], RegExp>> =
-          {
-            bilibili: /member\.bilibili\.com\/platform\/upload-manager\//,
-            douyin: /creator\.douyin\.com\/creator-micro\/content\/manage/,
-            toutiao: /mp\.toutiao\.com\/profile_v4\/manage\/content\//,
-            kuaishou: /cp\.kuaishou\.com\/article\/manage\//,
-            xiaohongshu: /note-manager/,
-          };
-        const manageUrlOk = manageUrlPatterns[platform]
-          ? manageUrlPatterns[platform]!.test(snapshot.url)
-          : true;
-        if ((matchedRaw || matchedNormalized) && manageUrlOk) {
-          await writeBrowserLog("backend-title-verified " + JSON.stringify({
-            platform, title: platformTitle, url: snapshot.url,
-            source: "manager-dom",
-            matched: matchedRaw
-              ? { kind: "raw", value: matchedRaw }
-              : { kind: "normalized", value: matchedNormalized },
-            text: snapshot.text.slice(0, 16000),
-          }));
-          if (platform === "xiaohongshu" || platform === "douyin") {
-            // 原创声明取证：抖音内容管理页/小红书笔记管理页都不展示"原创"
-            // 字样（2026-10-26 实测两页"原创"均 0 次命中），靠列表判断无效。
-            // 真正的声明状态在作品/笔记编辑页的"声明原创"开关上，因此进
-            // 编辑页读取该开关的 checked 状态作为权威证据（只读，不保存）。
-            const original = await this.readOriginalDeclaration(
-              wc,
-              platform,
-              platformTitle,
-            );
-            await writeBrowserLog(
-              "original-declaration " + JSON.stringify(original),
-            );
-          }
-          return { ok: true, url: snapshot.url };
+          return {ok:true,url:page.url};
         }
         await sleep(3000);
       }
     }
-    await writeBrowserLog(
-      "backend-title-miss " +
-        JSON.stringify({
-          platform,
-          title: platformTitle,
-          url: lastUrl || wc.getURL(),
-          text: (lastSnapshot || "").slice(0, 16000),
-        }),
-    );
-    return {
-      ok: false,
-      url: lastUrl || wc.getURL(),
-      reason: platformMap[platform].name + "作品管理未找到目标标题",
-    };
+    return {ok:false,url:wc.getURL(),reason:'平台未提供本次投稿的成功回执或可核对的新作品记录'};
   }
   /**
   /**
@@ -6297,6 +6174,7 @@ export class BrowserManager {
     await this.close(id);
   }
   async destroy() {
+    await this.reviews.shutdown();
     for (const timer of this.inspectTimers.values()) clearTimeout(timer);
     this.inspectTimers.clear();
     this.inspectVersions.clear();

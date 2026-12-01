@@ -74,3 +74,19 @@ test('persists the last selected accounts for each publish type', async () => {
     image_text: ['account-image'],
   });
 });
+
+test('a failed disk write keeps the previous value and allows an identical retry', async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'multipublish-store-'));
+  const store = makeStore(directory);
+  await store.load();
+  const tempFile = path.join(directory, 'data.json.tmp');
+  await fs.mkdir(tempFile);
+  const change = data => { data.accounts.push('new name'); };
+  await assert.rejects(store.update(change));
+  assert.deepEqual(store.get(), empty);
+  await fs.rmdir(tempFile);
+  await store.update(change);
+  const reopened = makeStore(directory);
+  await reopened.load();
+  assert.deepEqual(reopened.get().accounts, ['new name']);
+});

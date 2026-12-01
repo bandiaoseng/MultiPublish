@@ -3,6 +3,19 @@ import assert from 'node:assert/strict';
 import { setCustomVideoCover } from './video-cover.ts';
 import type { CoverIO, CoverSnapshot, CoverVariant } from './video-cover.ts';
 
+test('Kuaishou confirms before the uploaded tab snaps back to the video frame',async()=>{
+  const f=fake();let elapsed=0,confirmedAt=Infinity;const sleep=f.io.sleep,read=f.io.read,action=f.io.action;
+  f.io.action=async(kind,variant)=>{if(kind==='confirm')confirmedAt=elapsed;return action(kind,variant)};
+  f.io.sleep=async ms=>{if(f.events.some(x=>x.startsWith('upload:')))elapsed+=ms;await sleep(ms)};
+  f.io.read=async variant=>{const state=await read(variant);if(elapsed>=500&&state.dialogs){state.uploaded=false;state.modalPreview=['default-frame']}return state};
+  await setCustomVideoCover(f.io,'kuaishou','cover.jpg');assert.equal(f.confirms(),1);assert.ok(confirmedAt<500);
+});
+test('Kuaishou never confirms a default-frame tab even when its preview keeps changing',async()=>{
+  const f=fake();const read=f.io.read;
+  f.io.read=async variant=>({...await read(variant),uploaded:false});
+  await assert.rejects(setCustomVideoCover(f.io,'kuaishou','cover.jpg'));assert.equal(f.confirms(),0);
+});
+
 function fake(options: { stale?: boolean; noProof?: boolean; busy?: boolean; login?: boolean; multiple?: boolean; noDialog?: boolean; separateEntries?: boolean } = {}) {
   let clock = 10000, dialog = false, uploaded = false, proof = false, confirms = 0;
   const applied = new Set<CoverVariant>();

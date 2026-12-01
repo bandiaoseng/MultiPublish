@@ -5,6 +5,8 @@ import {
   Button,
   Card,
   Checkbox,
+  DatePicker,
+  Radio,
   Empty,
   Form,
   Input,
@@ -38,19 +40,24 @@ import type {
   AppData,
   ContentType,
   Platform,
+  PlatformOptions,
   PublishDraft,
   PublishTask,
 } from "../../shared/types";
 import { platformMap, platforms } from "../../shared/platforms";
 import { Inbox } from './Inbox';
+import { TeamStats } from './TeamStats';
+import { BarChartOutlined } from '@ant-design/icons';
+import { PlatformPublishSettings } from './PlatformPublishSettings';
+import {ReviewActions} from './ReviewActions';
+import {accountPublishFlow, restorePublication, type PublishInput} from '../../shared/publish-flow';
+import dayjs from 'dayjs';
+import { scheduleText, validatePublishAt } from '../../shared/publish-schedule';
 import type { InboxData } from '../../shared/inbox';
+import {SoftwareUpdates} from './SoftwareUpdates';
+import type {SoftwareUpdate} from '../../shared/software-update';
 const { Header, Sider, Content } = Layout;
-type Page = "accounts" | "image" | "video" | "inbox";
-const declareOriginalPlatforms: Platform[] = [
-  "douyin",
-  "xiaohongshu",
-  "weixin",
-];
+type Page = "updates" | "accounts" | "image" | "video" | "inbox" | "team";
 const empty: AppData = {
   accounts: [],
   drafts: [],
@@ -68,6 +75,21 @@ const statusColor = {
   logged_out: "#ff4d4f",
 };
 function Main() {
+  const [update,setUpdate]=useState<SoftwareUpdate>({current:'',phase:'idle'});
+  const announced=useRef('');
+  useEffect(()=>{
+    const receive=(s:SoftwareUpdate)=>{
+      setUpdate(s);
+      if(s.phase==='available'&&s.version&&announced.current!==s.version){
+        announced.current=s.version;
+        message.info(<span>发现新版 {s.version}　<Button type="link" onClick={()=>setPage('updates')}>查看更新</Button></span>,10);
+      }
+    };
+    let received=false;
+    const stop=window.multiPublish.onUpdateChanged(s=>{received=true;receive(s)});
+    void window.multiPublish.updateAction().then(s=>{if(!received)receive(s)}).catch(()=>{});
+    return stop;
+  },[]);
   const [inboxData,setInboxData]=useState<InboxData>();
   const [data, setData] = useState(empty),
     [page, setPage] = useState<Page>("accounts"),
@@ -78,9 +100,13 @@ function Main() {
     host = useRef<HTMLDivElement>(null);
   const refresh = () => window.multiPublish.getData().then(setData);
   useEffect(()=>{
-    const refreshInbox=()=>{void window.multiPublish.getInbox().then(setInboxData).catch(()=>undefined)};
+    let inboxRequest=0;
+    const refreshInbox=()=>{
+      const request=++inboxRequest;
+      void window.multiPublish.getInbox().then(next=>{if(request===inboxRequest)setInboxData(next)}).catch(()=>undefined);
+    };
     refreshInbox();const stop=window.multiPublish.onInboxChanged(refreshInbox),stopShow=window.multiPublish.onInboxShow(()=>setPage('inbox'));
-    return ()=>{stop();stopShow()};
+    return ()=>{++inboxRequest;stop();stopShow()};
   },[]);
   useEffect(() => {
     refresh();
@@ -172,7 +198,9 @@ function Main() {
             },
             { key: "image", icon: <FileImageOutlined />, label: "图文发布" },
             { key: "video", icon: <VideoCameraOutlined />, label: "视频发布" },
+            {key:'updates',icon:<ReloadOutlined/>,label:<Badge dot={['available','ready'].includes(update.phase)}>软件更新</Badge>},
             { key: 'inbox', icon: <BellOutlined/>, label: <span>消息中心 <Badge size="small" count={inboxData?.entries.filter(e=>e.unread).length||0} overflowCount={99}/></span> },
+            { key: 'team', icon: <BarChartOutlined/>, label:'团队作品数据' },
           ]}
         />
       </Header>
@@ -314,7 +342,7 @@ function Main() {
               )}
             </Content>
           </Layout>
-        ) : page === 'inbox' ? (
+        ) : page === 'updates' ? <SoftwareUpdates state={update}/> : page === 'team' ? <TeamStats/> : page === 'inbox' ? (
           <Inbox accounts={data.accounts} data={inboxData}/>
         ) : (
           <Publish
@@ -379,9 +407,60 @@ function Publish({
     [coverPreview, setCoverPreview] = useState(""),
     [tags, setTags] = useState<string[]>([]),
     [tagInput, setTagInput] = useState(""),
-    [declareOriginal, setDeclareOriginal] = useState(false),
-    [baijiahaoAiGenerated, setBaijiahaoAiGenerated] = useState(false),
+    [platformOptions, setPlatformOptions] = useState<PlatformOptions>({}),
+    [scheduleMode, setScheduleMode] = useState(false),
+    [publishAt, setPublishAt] = useState<string>(),
+    [flowErrors,setFlowErrors] = useState<Record<string,string>>({}),
+    [loadedType,setLoadedType] = useState<string>(),
     [form] = Form.useForm();
+  const [version,setVersion]=useState<{file:string;value:NonNullable<PublishInput['videoVersion']>}>();
+  const currentVideo=type==='video'?media[0]:undefined;
+  useEffect(()=>{
+    if(!currentVideo){setVersion(undefined);return}
+    let active=true,reading=false;
+    const check=async()=>{
+      if(reading)return;
+      reading=true;
+      try{
+        const value=await window.multiPublish.videoVersion(currentVideo);
+        if(active)setVersion(old=>old?.file===currentVideo&&old.value.sha256===value.sha256&&old.value.modifiedAt===value.modifiedAt?old:{file:currentVideo,value});
+      }catch{if(active)setVersion(undefined)}finally{reading=false}
+    };
+    void check();
+    window.addEventListener('focus',check);
+    const interval=setInterval(check,5000);
+    return ()=>{active=false;clearInterval(interval);window.removeEventListener('focus',check)};
+  },[currentVideo]);
+  const coverRequest = useRef(0);
+  useEffect(() => () => { coverRequest.current++; }, [type]);
+  const commonTitle = Form.useWatch('title', form) || '';
+  const commonDescription = Form.useWatch('description', form) || '';
+  const selectedAccountIds:string[]=Form.useWatch('accountIds',form)||[];
+  const reviewTasks=data.tasks.filter(t=>['pending','opening','uploading','awaiting_review','review_ready'].includes(t.status)&&data.drafts.find(d=>d.id===t.draftId)?.platformOptions?.[t.platform]?.advancedFeatures?.length);
+  const input:PublishInput={videoVersion:version&&version.file===currentVideo?version.value:undefined,type,title:commonTitle,description:commonDescription,topics:tags,mediaPaths:media,coverPath:cover[0],accountIds:selectedAccountIds,platformOptions,publishAt:scheduleMode?(publishAt||'请选择统一发布时间'):undefined};
+  const flows=data.accounts.filter(a=>selectedAccountIds.includes(a.id)).map(a=>accountPublishFlow(data,input,a));
+  const actionable=flows.filter(f=>f.action&&f.action!=='reprepare');
+  const latestDraft=data.drafts.find(d=>d.type===type);
+  const restore=(draft:PublishInput)=>{
+    form.setFieldsValue({title:draft.title,description:draft.description,accountIds:draft.accountIds.filter(id=>data.accounts.some(a=>a.id===id))});
+    coverRequest.current++;
+    setMedia(draft.mediaPaths);setCover(draft.coverPath?[draft.coverPath]:[]);setCoverPreview('');setTags(draft.topics);
+    const at=draft.publishAt&&Number.isFinite(Date.parse(draft.publishAt))?draft.publishAt:undefined;
+    setPlatformOptions(draft.platformOptions||{});setScheduleMode((draft as PublishInput&{scheduleMode?:boolean}).scheduleMode??!!draft.publishAt);setPublishAt(at);setFlowErrors({});
+  };
+  const prepareReview=async(account:AppData['accounts'][number])=>{
+    if(submitting)return;setSubmitting(true);
+    try{
+      const values=await form.validateFields();
+      if(!media.length)throw Error('请先选择视频');
+      if(scheduleMode&&!publishAt)throw Error('请选择统一发布时间');
+      const options={...platformOptions[account.platform]};
+      if(['weixin','xiaohongshu'].includes(account.platform))options.declareOriginal??=false;
+      if(account.platform==='baijiahao')options.baijiahaoAiGenerated??=false;
+      setData(await window.multiPublish.prepareReview({type,title:values.title,description:values.description||'',topics:tags,mediaPaths:media,coverPath:cover[0],accountIds:[account.id],platformOptions:{[account.platform]:options},publishAt:validatePublishAt(scheduleMode?publishAt:undefined,[account.platform],type)}));
+      message.success('正在上传并准备高级编辑，完成后可在账号下方打开');
+    }catch(error){message.error(String(error))}finally{setSubmitting(false)}
+  };
   const extractCoverWithTimeout = (videoPath: string) =>
     Promise.race([
       window.multiPublish.extractCover(videoPath),
@@ -395,6 +474,8 @@ function Publish({
     setCover([]);
     setCoverPreview("");
     setTags([]);
+    setPlatformOptions({});
+    setScheduleMode(false);setPublishAt(undefined);
     const saved = data.accountSelections[type];
     if (data.accounts.length) {
       form.setFieldsValue({
@@ -406,7 +487,13 @@ function Publish({
               ),
       });
     }
-  }, [type, data.accounts.length]);
+    try{const saved=JSON.parse(localStorage.getItem('publish-composer-v1-'+type)||'null');if(saved?.type===type&&typeof saved.title==='string'&&typeof saved.description==='string'&&Array.isArray(saved.topics)&&Array.isArray(saved.mediaPaths)&&Array.isArray(saved.accountIds))restore(saved)}catch{/* Ignore an incomplete local draft; keep publication history. */}
+    setLoadedType(type);
+  }, [type]);
+  useEffect(()=>{
+    if(loadedType!==type)return;
+    try{localStorage.setItem('publish-composer-v1-'+type,JSON.stringify({...input,publishAt:scheduleMode?publishAt:undefined,scheduleMode}))}catch{/* Publication history is still persisted by the main process. */}
+  },[loadedType,type,commonTitle,commonDescription,media,cover,tags,platformOptions,publishAt,scheduleMode,selectedAccountIds]);
   const saveAccountSelection = async (accountIds: string[]) => {
     form.setFieldsValue({ accountIds });
     try {
@@ -418,44 +505,19 @@ function Publish({
       );
     }
   };
-  async function submit() {
-    if (submitting) return;
-    let hidePreparing: (() => void) | undefined;
+  async function continueAccounts(ids:string[]) {
+    if(submitting||!ids.length)return;
+    setSubmitting(true);setFlowErrors({});
     try {
-      setSubmitting(true);
-      const value = await form.validateFields();
-      if (!media.length) {
-        message.error(type === "video" ? "请选择视频文件" : "请选择图片素材");
-        return;
-      }
-      hidePreparing = message.loading("正在准备发布任务并处理封面…", 0);
-      const created = await window.multiPublish.createPublish({
-        type,
-        title: value.title,
-        description: value.description || "",
-        topics: tags,
-        mediaPaths: media,
-        coverPath: cover[0],
-        accountIds: value.accountIds,
-        declareOriginal: declareOriginal || undefined,
-        baijiahaoAiGenerated: baijiahaoAiGenerated || undefined,
-      });
-      setData(created);
-      message.success("一键发布已开始，可在发布记录查看进度");
-      window.multiPublish
-        .autoPublish(created.drafts[0].id)
-        .then(setData)
-        .catch((error) => message.error(String(error)));
-    } catch (error) {
-      message.error(
-        "创建发布任务失败：" +
-          (error instanceof Error ? error.message : String(error)),
-      );
-    } finally {
-      hidePreparing?.();
-      setSubmitting(false);
-    }
+      const result=await window.multiPublish.continuePublish({...input,accountIds:ids});
+      setData(result.data);
+      setFlowErrors(Object.fromEntries(result.outcomes.filter(o=>!o.started).map(o=>[o.accountId,o.message])));
+      const count=result.outcomes.filter(o=>o.started).length;
+      if(count)message.success(`已启动 ${count} 个账号，请在各账号卡片查看进度`);
+      else message.info('没有重复提交；请查看各账号下方的具体原因');
+    }catch(error){message.error(String(error))}finally{setSubmitting(false)}
   }
+  async function submit(){await continueAccounts(actionable.map(f=>f.accountId))}
   return (
     <Layout className="publish-workspace">
       <Sider width={190} theme="light" className="publish-nav">
@@ -478,6 +540,7 @@ function Publish({
             title={type === "video" ? "新建视频发布" : "新建图文发布"}
             className="publish-card"
           >
+            {latestDraft&&<div className="publish-resume-banner"><Typography.Text>继续最近的《{latestDraft.title}》：载入原内容后，可查看五个平台各自的进度。</Typography.Text><Button data-action="restore-latest" onClick={()=>restore(restorePublication(data,latestDraft))}>载入内容并查看进度</Button></div>}
             <Form form={form} layout="vertical">
               <Form.Item
                 label={type === "video" ? "视频文件" : "图片素材"}
@@ -489,9 +552,12 @@ function Publish({
                     const files = await window.multiPublish.pickFiles(
                       type === "video" ? "video" : "images",
                     );
+                    if (!files.length) return;
+                    const request = ++coverRequest.current;
                     setMedia(files);
                     setCover([]);
                     setCoverPreview("");
+                    setPlatformOptions({});
                     if (type === "video" && files[0]) {
                       const filename = files[0]
                         .split(/[\\/]/)
@@ -505,12 +571,13 @@ function Publish({
                         const generated = await extractCoverWithTimeout(
                           files[0],
                         );
-                        if (generated) {
+                        if (generated && request === coverRequest.current) {
                           setCover([generated.path]);
                           setCoverPreview(generated.dataUrl);
                           message.success("已自动提取视频首帧封面");
                         }
                       } catch (error) {
+                        if (request !== coverRequest.current) return;
                         message.error(
                           "封面提取失败：" +
                             (error instanceof Error
@@ -527,7 +594,7 @@ function Publish({
                   <Tag
                     key={x}
                     closable
-                    onClose={() => setMedia(media.filter((y) => y !== x))}
+                    onClose={() => { coverRequest.current++; setMedia(media.filter(y => y !== x)); if (type === "video") { setCover([]); setCoverPreview(""); } }}
                   >
                     {x.split(/[\\/]/).pop()}
                   </Tag>
@@ -605,17 +672,19 @@ function Publish({
                       disabled={!media[0]}
                       onClick={async () => {
                         if (!media[0]) return;
+                        const request = ++coverRequest.current;
                         const hide = message.loading("正在提取视频首帧…", 0);
                         try {
                           const generated = await extractCoverWithTimeout(
                             media[0],
                           );
-                          if (generated) {
+                          if (generated && request === coverRequest.current) {
                             setCover([generated.path]);
                             setCoverPreview(generated.dataUrl);
                             message.success("首帧封面提取成功");
                           }
                         } catch (error) {
+                          if (request !== coverRequest.current) return;
                           message.error(
                             "封面提取失败：" +
                               (error instanceof Error
@@ -631,8 +700,9 @@ function Publish({
                     </Button>
                     <Button
                       onClick={async () => {
+                        const request = coverRequest.current;
                         const selected = await window.multiPublish.pickFiles("cover");
-                        if (selected.length) { setCover(selected); setCoverPreview(""); }
+                        if (selected.length && request === coverRequest.current) { coverRequest.current++; setCover(selected); setCoverPreview(""); }
                       }}
                     >
                       选择封面
@@ -649,6 +719,13 @@ function Publish({
                 </Form.Item>
               )}
               <Form.Item label="发布账号">
+                {!!flows.length&&<Table className="publish-flow-overview" data-testid="publish-flow-overview" size="small" rowKey="accountId" pagination={false} dataSource={flows} columns={[
+                  {title:'平台',render:(_:unknown,f:typeof flows[number])=>platformMap[data.accounts.find(a=>a.id===f.accountId)!.platform].name,width:90},
+                  {title:'当前状态',dataIndex:'label',width:205},
+                  {title:'是否提交',dataIndex:'submitted',width:145},
+                  {title:'还需处理',render:(_:unknown,f:typeof flows[number])=>f.state==='submitted'?'自动跳过，不会重复发布':f.issues.join('；')||'可以继续发布'},
+                  {title:'查看',width:75,render:(_:unknown,f:typeof flows[number])=><Button type="link" onClick={()=>document.querySelector(`[data-flow-account="${f.accountId}"]`)?.scrollIntoView({block:'center',behavior:'smooth'})}>详情</Button>},
+                ]}/>}
                 <Form.Item noStyle shouldUpdate>
                   {() => {
                     const selected = form.getFieldValue("accountIds") || [];
@@ -680,88 +757,43 @@ function Publish({
                   noStyle
                   rules={[{ required: true, message: "请选择账号" }]}
                 >
-                  <Checkbox.Group
-                    className="account-grid"
-                    onChange={(values) =>
-                      void saveAccountSelection(values as string[])
-                    }
-                  >
-                    {data.accounts.map((a) => (
-                      <Checkbox value={a.id} key={a.id}>
-                        <i
-                          style={{ background: platformMap[a.platform].color }}
-                        >
-                          {platformMap[a.platform].name.slice(0, 1)}
-                        </i>
-                        {a.name}
-                      </Checkbox>
-                    ))}
-                  </Checkbox.Group>
+                  <PlatformPublishSettings
+                    accounts={data.accounts}
+                    type={type}
+                    options={platformOptions}
+                    onOptionsChange={setPlatformOptions}
+                    onChange={ids=>void saveAccountSelection(ids)}
+                    reviewTasks={reviewTasks}
+                    flows={flows}
+                    errors={flowErrors}
+                    onContinue={ids=>void continueAccounts(ids)}
+                    onData={setData}
+                    onPrepare={prepareReview}
+                    preparing={submitting}
+                    common={{title:commonTitle,description:commonDescription,topics:tags,coverPath:cover[0]}}
+                  />
                 </Form.Item>
               </Form.Item>
-              <Form.Item
-                noStyle
-                shouldUpdate={(prev, next) => prev.accountIds !== next.accountIds}
-              >
-                {() => {
-                  const ids: string[] = form.getFieldValue('accountIds') || [];
-                  if (!data.accounts.some(a => a.platform === 'baijiahao' && ids.includes(a.id))) return null;
-                  return <Form.Item label="百家号发布要求">
-                    <Typography.Paragraph type="secondary">标题 9～30 字。竖版或方形封面会为百家号自动补边为 16:9，保留完整画面，其他平台使用原封面。登录或安全验证需要本人完成。</Typography.Paragraph>
-                    <Checkbox checked={baijiahaoAiGenerated} onChange={e => setBaijiahaoAiGenerated(e.target.checked)}>含 AI 生成内容（仅用于百家号创作声明）</Checkbox>
-                  </Form.Item>;
-                }}
-              </Form.Item>
-              <Form.Item
-                noStyle
-                shouldUpdate={(prev, next) => prev.accountIds !== next.accountIds}
-              >
-                {() => {
-                  const selected: string[] =
-                    form.getFieldValue("accountIds") || [];
-                  const selectedPlatforms = new Set(
-                    data.accounts
-                      .filter((a) => selected.includes(a.id))
-                      .map((a) => a.platform),
-                  );
-                  const showOriginal = declareOriginalPlatforms.some(
-                    (platform) => selectedPlatforms.has(platform),
-                  );
-                  if (!showOriginal) return null;
-                  return (
-                    <Form.Item label="发布选项">
-                      {showOriginal && (
-                        <div>
-                          <Checkbox
-                            checked={declareOriginal}
-                            onChange={(e) =>
-                              setDeclareOriginal(e.target.checked)
-                            }
-                          >
-                            声明原创
-                          </Checkbox>
-                          <Typography.Text
-                            type="secondary"
-                            style={{ marginLeft: 8 }}
-                          >
-                            勾选后在抖音、小红书、视频号发布时自动声明原创
-                          </Typography.Text>
-                        </div>
-                      )}
-                    </Form.Item>
-                  );
-                }}
-              </Form.Item>
-              <Button
-                type="primary"
-                size="large"
-                icon={<SendOutlined />}
-                onClick={submit}
-                disabled={!data.accounts.length || submitting}
-                loading={submitting}
-              >
-                一键发布
-              </Button>
+              {type==='video'&&<Form.Item label="统一发布时间">
+                <Space direction="vertical" size={10} style={{width:'100%'}}>
+                  <Radio.Group value={scheduleMode} onChange={e=>setScheduleMode(e.target.value)}>
+                    <Radio value={false}>立即发布</Radio><Radio value={true}>平台定时发布</Radio>
+                  </Radio.Group>
+                  {scheduleMode&&<>
+                    <DatePicker data-testid="publish-at" showTime={{format:'HH:mm'}} format="YYYY-MM-DD HH:mm" value={publishAt?dayjs(scheduleText(publishAt)):null}
+                      onChange={value=>setPublishAt(value?new Date(value.format('YYYY-MM-DDTHH:mm:00')+'+08:00').toISOString():undefined)} placeholder="选择统一发布时间" />
+                    <Typography.Text type="secondary">统一使用北京时间；至少提前 3 小时，暂支持未来 7 天。现在上传，全部平台显示“已提交定时”后即可关闭电脑。平台审核可能影响实际公开时间。</Typography.Text>
+                    {publishAt&&<Typography.Text>计划发布：{scheduleText(publishAt)}（北京时间）</Typography.Text>}
+                  </>}
+                </Space>
+              </Form.Item>}
+              <div className="publish-flow-summary" data-testid="publish-flow-summary">
+                <Typography.Paragraph strong>所选 {flows.length} 个账号：已提交 {flows.filter(f=>f.state==='submitted').length} · 可继续 {actionable.length} · 待确认 {flows.filter(f=>f.state==='editing').length} · 上传/提交中 {flows.filter(f=>f.state==='processing').length} · 其他待处理 {flows.filter(f=>f.action==='reprepare'||(!f.action&&!['submitted','editing','processing'].includes(f.state))).length}</Typography.Paragraph>
+                <Button type="primary" size="large" data-action="continue-ready" icon={<SendOutlined />} onClick={submit} disabled={!actionable.length||submitting} loading={submitting}>继续可处理的 {actionable.length} 个账号</Button>
+                <Typography.Paragraph type="secondary" style={{marginTop:12}}>只处理上方显示“可发布”“设置已确认”或“可上传并准备高级编辑”的账号。缺项、等待确认和已提交的账号自动跳过，不影响其他账号。高级编辑仅上传，确认后需再次点击发布。</Typography.Paragraph>
+                {!actionable.length&&<Typography.Text>当前没有可直接继续的账号，请查看各账号卡片的缺项、编辑状态或提交结果。</Typography.Text>}
+                {!!reviewTasks.length&&<Typography.Paragraph type="secondary">已准备的任务使用准备时的内容；修改上方内容不会改动平台编辑页。重新打开高级编辑会取消之前的确认。会话结束的账号请单独重新准备。</Typography.Paragraph>}
+              </div>
             </Form>
           </Card>
         ) : (
@@ -797,12 +829,14 @@ function PublishRecords({
   const tasksFor = (id: string) => data.tasks.filter((t) => t.draftId === id);
   const cols = [
     { title: type === "video" ? "视频标题" : "图文标题", dataIndex: "title" },
+    { title: '计划发布', render: (_:unknown,d:PublishDraft)=>d.publishAt?scheduleText(d.publishAt)+'（北京时间）':'立即发布' },
     {
       title: "发布记录",
       render: (_: unknown, d: PublishDraft) => {
         const ts = tasksFor(d.id),
           ok = ts.filter((t) => t.status === "success").length,
-          bad = ts.filter((t) => t.status === "failed").length;
+          bad = ts.filter((t) => t.status === "failed").length,
+          scheduled = ts.filter(t=>t.status==='scheduled').length;
         return (
           <Space>
             <Button
@@ -815,7 +849,8 @@ function PublishRecords({
             <Button type="link" danger onClick={() => setDetail(d)}>
               × {bad}
             </Button>
-            <span className="pending-count">待处理 {ts.length - ok - bad}</span>
+            {scheduled>0&&<Tag color="blue">已提交定时 {scheduled}</Tag>}
+            <span className="pending-count">待处理 {ts.length - ok - bad - scheduled}</span>
           </Space>
         );
       },
@@ -848,8 +883,18 @@ function PublishRecords({
       render: (_: unknown, t: PublishTask) =>
         t.status === "success" ? (
           <Tag color="success">✓ 发布成功</Tag>
+        ) : t.status === 'scheduled' ? (
+          <Tag color="blue">已提交定时</Tag>
+        ) : t.status === 'schedule_unconfirmed' ? (
+          <Tag color="warning">定时待核对</Tag>
+        ) : t.status === 'submission_unconfirmed' ? (
+          <Tag color="warning">提交待核对</Tag>
+        ) : t.status === 'review_expired' ? (
+          <Tag color="warning">会话已结束 · 未提交</Tag>
         ) : t.status === "failed" ? (
           <Tag color="error">× 发布失败</Tag>
+        ) : t.status==='awaiting_review'||t.status==='review_ready' ? (
+          <Tag color={t.status==='review_ready'?'green':'blue'}>{t.status==='review_ready'?'设置已确认':'待确认设置'}</Tag>
         ) : t.status === "uploading" ? (
           <Tag color="processing">正在上传</Tag>
         ) : t.status === "publishing" ? (
@@ -871,7 +916,9 @@ function PublishRecords({
       width: 380,
       render: (_: unknown, t: PublishTask) => (
         <Space>
-          {["success", "failed"].includes(t.status) && (
+          {['awaiting_review','review_ready'].includes(t.status)&&<Space direction="vertical"><ReviewActions task={t} onData={setData}/>{t.status==='review_ready'&&<Button type="primary" onClick={async()=>{try{setData(await window.multiPublish.publishReviews([t.id]))}catch(e){message.error(String(e))}}}>使用设置发布</Button>}</Space>}
+          {t.status === 'review_expired' && <Button onClick={async()=>{try{setData(await window.multiPublish.retryTask(t.id))}catch(e){message.error(String(e))}}}>重新准备高级编辑</Button>}
+          {t.status === "failed" && (
             <Button
               type="primary"
               onClick={async () =>
@@ -891,12 +938,12 @@ function PublishRecords({
               重新发布
             </Button>
           )}
-          {!["success", "failed"].includes(t.status) && (
+          {t.status==="manual_required" && (
             <Button type="primary" onClick={() => openTask(t)}>
               打开发布页
             </Button>
           )}
-          {!["success", "failed"].includes(t.status) && (
+          {["manual_required","submission_unconfirmed","schedule_unconfirmed"].includes(t.status) && (
             <Button
               onClick={async () =>
                 setData(await window.multiPublish.completeTask(t.id))
@@ -905,7 +952,7 @@ function PublishRecords({
               标记成功
             </Button>
           )}
-          {!["success", "failed"].includes(t.status) && (
+          {["manual_required","submission_unconfirmed","schedule_unconfirmed"].includes(t.status) && (
             <Button
               danger
               onClick={() => {

@@ -60,16 +60,19 @@ export async function setCustomVideoCover(io: CoverIO, platform: CoverPlatform, 
       let stable = 0;
       let lastPreview = '';
       while (io.now() < deadline) {
-        await io.sleep(500);
+        await io.sleep(platform === 'kuaishou' ? 100 : 500);
         const state = await io.read(tab);
         if (state.login || state.error) throw new Error(state.error || '平台要求本人完成安全验证');
+        // Kuaishou can snap back to the frame tab after a short delay. Confirm
+        // the visible uploaded image immediately; generic img stability is not proof.
+        if (platform === 'kuaishou' && state.uploaded && !state.busy) { stable = 2; break; }
         const fingerprint = state.modalPreview.join('|');
         const applied = changed(beforeUpload.modalPreview, state.modalPreview) || (!beforeUpload.uploaded && state.uploaded);
         stable = applied && !state.busy && fingerprint === lastPreview ? stable + 1 : 0;
         lastPreview = fingerprint;
-        if (stable >= 2) break;
+        if (stable >= 2 && platform !== 'kuaishou') break;
       }
-      if (stable < 2) throw new Error('自选封面上传未确认完成，已停止提交视频');
+      if (stable < 2 || (platform === 'kuaishou' && !(await io.read(tab)).uploaded)) throw new Error('自选封面上传未确认完成，已停止提交视频');
     }
     const deadline = io.now() + 45000;
     let saved = false;
@@ -83,6 +86,7 @@ export async function setCustomVideoCover(io: CoverIO, platform: CoverPlatform, 
           saved = true; break;
         }
       } else if (!state.busy && io.now() - lastClickAt >= 1500) {
+        if (platform === 'kuaishou' && !state.uploaded) throw new Error('快手封面已切回视频截图，已停止提交，请重新选择自选封面');
         if (await io.action('confirm', variant)) lastClickAt = io.now();
       }
       await io.sleep(500);
@@ -114,7 +118,7 @@ export function coverPageAction(platform: CoverPlatform, variant: CoverVariant, 
     kuaishou: '[class*="cover"],[class*="Cover"]',
     xiaohongshu: '.upload-cover,.cover-plugin-preview,[class*="cover-preview"]',
     weixin: variant === 'portrait' ? '.vertical-cover-wrap' : variant === 'landscape' ? '.horizontal-cover-wrap' : '.vertical-cover-wrap,.horizontal-cover-wrap,.cover-set-inner',
-    baijiahao:'[data-testid="cover-preview"],.cover-preview',
+    baijiahao:'[data-testid="cover-preview"],[data-testid="select-cover"],.cover-preview',
   };
   let previewRoots = Array.from(document.querySelectorAll(rootsByPlatform[platform])).filter(el => visible(el) && !inDialog(el));
   const baijiahaoControls=platform==='baijiahao'?[...previewRoots]:[];
@@ -139,7 +143,9 @@ export function coverPageAction(platform: CoverPlatform, variant: CoverVariant, 
     busy: /上传中|正在上传|图片处理中|正在处理图片|[1-9][0-9]?%/.test(modalText) && !/上传成功|上传完成|100%/.test(modalText),
     error: (modalText.match(/(?:上传失败|图片处理失败|不支持该格式|图片大小超出|图片尺寸不符合)[^\n]*/) || [''])[0],
     login: /\/login(?:[/?]|$)|\/auth(?:[/?]|$)/.test(location.pathname) || /请完成安全验证|扫码登录|密码登录/.test(document.body.innerText),
-    uploaded: /清空上传|重新上传封面|图片上传成功|封面上传成功/.test(modalText),
+    uploaded: platform === 'kuaishou'
+      ? dialogs.some(root => [...root.querySelectorAll<HTMLElement>('*')].some(el => visible(el) && /^(清空上传|重新上传封面)$/.test(text(el))))
+      : /清空上传|重新上传封面|图片上传成功|封面上传成功/.test(modalText),
     portrait: platform==='baijiahao'?baijiahaoControls.some(el=>{const r=el.getBoundingClientRect();return r.height>r.width}):platform === 'weixin' ? Array.from(document.querySelectorAll('.vertical-cover-wrap')).some(visible) : /设置竖封面/.test(modalText),
     landscape: platform==='baijiahao'?baijiahaoControls.some(el=>{const r=el.getBoundingClientRect();return r.width>=r.height}):platform === 'weixin' ? Array.from(document.querySelectorAll('.horizontal-cover-wrap')).some(visible) : /设置横封面/.test(modalText),
     separateEntries: platform === 'douyin' && douyinControls.some(el=>/竖封面/.test(text(el))) && douyinControls.some(el=>/横封面/.test(text(el))),
@@ -152,7 +158,7 @@ export function coverPageAction(platform: CoverPlatform, variant: CoverVariant, 
     const match=getComputedStyle(el).backgroundImage.match(/^url\(["']?(.*?)["']?\)$/);return match?[match[1]]:[];
   }))].slice(0,8)};
   if (action === 'dismissGuide') {
-    const guides = Array.from(document.querySelectorAll('.shepherd-element,.d-modal,.semi-modal-content,.weui-desktop-dialog,[class*="guide"],[class*="Guide"]')).filter(el=>visible(el)&&/视频可以PK封面啦|视频预览功能|新手引导|修改视频的描述和封面/.test(el.innerText));
+    const guides = Array.from(document.querySelectorAll('.shepherd-element,.d-modal,.semi-modal-content,.weui-desktop-dialog,[class*="guide"],[class*="Guide"],[class*="popover"],[class*="tooltip"]')).filter(el=>visible(el)&&/视频可以PK封面啦|视频预览功能|新手引导|修改视频的描述和封面|视频新增一键填写功能/.test(el.innerText));
     for (const guide of guides) {
       const button = Array.from(guide.querySelectorAll('button,span,div')).find(el=>visible(el)&&/^(我知道了|知道了|跳过)$/.test(text(el)));
       if (button) { (button as HTMLElement).click(); return { state, found:true }; }
@@ -164,7 +170,7 @@ export function coverPageAction(platform: CoverPlatform, variant: CoverVariant, 
   if (action === 'open') {
     target = previewRoots.find(el => /upload-cover|vertical-cover-wrap|horizontal-cover-wrap|cover-set-inner/.test(el.className)) as HTMLElement | undefined;
     if(platform==='weixin'&&target)target=byText(target,['编辑','选择封面'])||target;
-    if(platform==='baijiahao')target=previewRoots.find(el=>!!el.querySelector('img,canvas')) as HTMLElement|undefined;
+    if(platform==='baijiahao')target=(previewRoots.find(el=>/选择封面|设置封面/.test(text(el)))||previewRoots.find(el=>!!el.querySelector('img,canvas'))||previewRoots[0]) as HTMLElement|undefined;
     if (platform === 'xiaohongshu') {
       target = Array.from(document.querySelectorAll('.upload-cover,.cover-plugin-preview .default')).find(el=>visible(el)&&!inDialog(el)) as HTMLElement | undefined;
       if(target)target=byText(target,['编辑封面'])||target;
@@ -178,7 +184,13 @@ export function coverPageAction(platform: CoverPlatform, variant: CoverVariant, 
     target ||= previewRoots.find(el => !!el.querySelector('img')) as HTMLElement | undefined;
   } else if (action === 'tab' && active) target = byText(active, [variant === 'portrait' ? '设置竖封面' : '设置横封面']);
   else if (action === 'uploadTab' && active) target = byText(active, ['上传封面','本地上传']);
-  else if (action === 'confirm' && active) target = byText(active, ['确定','确认','完成','保存','确认应用','仍然完成']);
+  else if (action === 'confirm' && active) {
+    if (platform === 'kuaishou' && !state.uploaded) return {state, found:false};
+    // Saving the portrait cover can open this nested recommendation. Finish
+    // the current save; the separate-entry flow still uploads landscape next.
+    const recommendation = platform === 'douyin' ? innerDialogs.find(el => /设置横封面获更多流量/.test(text(el))) : undefined;
+    target = recommendation ? byText(recommendation, ['暂不设置']) : byText(active, ['确定','确认','完成','保存','确认应用','仍然完成']);
+  }
   else if (action === 'input' && active) {
     let inputs = Array.from(active.querySelectorAll<HTMLInputElement>('input[type="file"]')).filter(el => !el.disabled && visible(el.parentElement) && !/video/i.test(el.accept) && (!el.accept || /image|png|jpe?g|webp/i.test(el.accept)));
     if (platform === 'douyin') {
