@@ -1,6 +1,6 @@
 {
   "name": "multipublish",
-  "version": "0.1.59",
+  "version": "0.1.60",
   "description": "自媒体、短视频多平台一键发布平台",
   "main": "dist-electron/main/index.js",
   "author": "whut09",
@@ -9,6 +9,7 @@
   "scripts": {
     "dev": "electron-vite dev",
     "build": "electron-vite build",
+    "test:reply": "node scripts/test-douyin-comment-reply.cjs",
     "typecheck": "tsc --noEmit",
     "test": "node --experimental-strip-types --test src/main/persistent-store.test.mjs src/main/data-location.test.ts src/main/ffmpeg.test.ts src/main/publish-verification.test.ts src/main/baijiahao.test.ts src/main/video-cover.test.ts src/main/inbox-core.test.ts src/main/inbox-adapters.test.ts src/main/inbox-collect.test.ts src/main/inbox-errors.test.ts src/main/publish-dedup.test.ts src/shared/platform-options.test.ts src/shared/publish-schedule.test.ts src/main/native-schedule.test.ts src/main/review-sessions.test.ts src/shared/publish-flow.test.ts src/main/douyin-inbox.test.ts src/shared/team-stats.test.ts src/shared/public-team.test.ts src/shared/team-production.test.ts src/shared/kuaishou-time.test.ts services/team-stats/service.test.mjs",
     "dist": "npm run build && electron-builder --win nsis"

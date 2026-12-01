@@ -5,7 +5,7 @@ import { InboxStore } from './inbox-store';
 import { beginReply, finishReply, inboxChannelId, mergeInbox, recoverReplies, removeGroupMessages } from './inbox-core';
 import { inboxFromResponses, inboxUrls, isInboxReadResponse, matchesInboxReply, validInboxUrl, type InboxResponse } from './inbox-adapters';
 import { inboxPage } from './inbox-page';
-import { locateDouyinLegacyComment } from './douyin-comment-locate';
+import { locateDouyinComment } from './douyin-comment-locate';
 import { collectInbox } from './inbox-collect';
 import { inboxFailure, recordInboxFailure } from './inbox-errors';
 // Match the existing publisher without importing or initializing its upload machinery.
@@ -198,15 +198,12 @@ export class InboxManager {
   async markAllRead() { await this.store.update(data=>{for(const e of data.entries)e.unread=false});this.changed();return this.get(); }
   private target(id: string) { const entry=this.get().entries.find(e=>e.id===id),account=this.accounts().find(a=>a.id===entry?.accountId);if(!entry||!account)throw new Error('消息或账号已不存在');return {entry,account}; }
   private async locate(state:InboxWindow,account:Account,entry:InboxEntry){
-    const legacy = account.platform === 'douyin' && entry.kind === 'comment' && (
-      entry.remoteId.startsWith('@') ||
-      this.get().channels.find(c => c.accountId === account.id && c.kind === 'comment')?.collectionState?.modes?.[entry.postId || ''] === 'legacy'
-    );
-    if (legacy) {
+    // The collection endpoint used for a work does not determine which UI shows its comments.
+    if (account.platform === 'douyin' && entry.kind === 'comment') {
       const target = {...entry, replyDraft:'', replies:[]};
       return timeout(state.win.webContents.executeJavaScript(
-        '(' + locateDouyinLegacyComment.toString() + ')(' + JSON.stringify(target) + ')'
-      ), 50000, '抖音旧作品回复定位超时，草稿已保留');
+        '(' + locateDouyinComment.toString() + ')(' + JSON.stringify(target) + ')'
+      ), 65000, '查找这条抖音评论超时，回复草稿已保留');
     }
     const deadline=Date.now()+15000;let result:any;
     do{const hints=inboxFromResponses(account.platform,entry.kind,state.responses).items;result=await this.page(state,'locate',account,entry.kind,[...hints,entry],entry);if(result.located)return result;if(Date.now()<deadline)await sleep(1000);}while(Date.now()<deadline);

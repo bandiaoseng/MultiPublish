@@ -19,6 +19,7 @@
 !/docs/releases/*.md
 !/.github/workflows/windows-release.yml
 !/scripts/prepare-release.mjs
+!/scripts/test-douyin-comment-reply.cjs
 !/services/team-stats/*.mjs
 !/services/team-stats/README.md
 !/licenses/*-LICENSE.txt
