@@ -1,0 +1,72 @@
+name: 同步 Windows 正式更新
+on:
+  release:
+    types: [published, edited]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+concurrency:
+  group: multipublish-update-feed
+  cancel-in-progress: false
+
+jobs:
+  update:
+    if: github.event_name == 'workflow_dispatch' || (!github.event.release.draft && !github.event.release.prerelease)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: 核对最新正式安装包并启用客户端更新
+        shell: ruby {0}
+        run: |
+          require 'json'
+          require 'yaml'
+          require 'digest'
+          require 'base64'
+          require 'time'
+          require 'date'
+          require 'open3'
+
+          def gh(*args)
+            output, status = Open3.capture2('gh', *args)
+            abort "GitHub 操作失败 #{args.first}" unless status.success?
+            output
+          end
+
+          pages = gh('api', '--paginate', '--slurp', "repos/#{ENV.fetch('GH_REPO')}/releases?per_page=100")
+          builds = JSON.parse(pages).flatten(1).filter_map do |release|
+            next if release['draft'] || release['prerelease']
+            match = /\Av?(\d+\.\d+\.\d+)(?:-windows)?\z/.match(release['tag_name'])
+            next unless match
+            version = match[1]
+            asset = release['assets'].find { |a| a['name'] == "MultiPublish-Setup-#{version}.exe" && a['state'] == 'uploaded' }
+            [version, release, asset] if asset
+          end
+          abort '没有找到 Windows 正式安装包' if builds.empty?
+          version, release, asset = builds.max_by { |v, r, _| [v.split('.').map(&:to_i), r['published_at']] }
+          tag = release.fetch('tag_name')
+          name = asset.fetch('name')
+          url = asset.fetch('browser_download_url')
+          gh('release', 'download', tag, '--pattern', name)
+          abort '安装包大小不符' unless File.size(name) == asset.fetch('size')
+          digest = asset['digest']
+          abort '安装包校验失败' if digest && digest != "sha256:#{Digest::SHA256.file(name).hexdigest}"
+          sha = Base64.strict_encode64(Digest::SHA512.file(name).digest)
+          entry = { 'url' => url, 'size' => File.size(name), 'sha512' => sha }
+          present = release['assets'].any? { |a| a['name'] == 'latest.yml' }
+          if present
+            gh('release', 'download', tag, '--pattern', 'latest.yml')
+            old = YAML.safe_load_file('latest.yml', permitted_classes: [Time, Date]) || {}
+          end
+          unless present && old['version'] == version && old['files'] == [entry] && old['path'] == name && old['sha512'] == sha
+            info = { 'version' => version, 'files' => [entry], 'path' => name, 'sha512' => sha,
+                     'releaseDate' => release['published_at'], 'releaseName' => release['name'],
+                     'releaseNotes' => release['body'].to_s }
+            File.write('latest.yml', YAML.dump(info))
+            gh('release', 'upload', tag, 'latest.yml', *(present ? ['--clobber'] : []))
+          end
+          gh('release', 'edit', tag, '--latest')
+          puts "正式更新已指向 #{version}"
